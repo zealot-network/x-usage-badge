@@ -8,6 +8,8 @@ X API Usage Tracker (“the extension”, formerly X Usage Badge) is an unoffici
 
 The extension shows your X Developer Console usage in the Chrome toolbar and popup: prepaid credit balance, billing-cycle spend vs spend cap, auto-recharge status, post-read meter, package tier, and billing-cycle reset timing.
 
+An optional paid upgrade, **Pro**, adds alerts, a spend forecast, and a longer spend history with CSV export. Everything described under “Pro” below applies only if you buy and activate Pro, except the local history noted there.
+
 ## Data the extension accesses
 
 To fulfill that single purpose, the extension:
@@ -15,25 +17,55 @@ To fulfill that single purpose, the extension:
 1. **Reads your X session cookies** on `console.x.com` (`auth_token` and `twid` to detect that you are signed in, and `ct0` as the CSRF token the console APIs require) so it can call the Developer Console APIs while you are signed in. The extension does not ask you to paste a token and does not modify or store the cookie values separately.
 2. **Requests usage and billing summary data from `console.x.com`** (the same unofficial console APIs used by the Credits and Usage pages).
 3. **Stores a local cache** of what it read (your developer account name and ID, package name, prepaid and free credit balances and the free-credit expiry date, billing-cycle spend and spend cap, auto-recharge threshold and status, post-read usage against its cap, 30-day usage counts and estimated cost by event type, request totals, billing-cycle start and end dates, and the time and result of the last refresh) in Chrome’s `chrome.storage` on your device so the badge and popup can update without re-fetching every click.
+4. **Keeps a local daily history** of spend, usage counts by event type, and end-of-day credit balance, for up to two years, in `chrome.storage` on your device. It is recorded for all users so the Pro chart has data if you upgrade later. It is never sent anywhere. Removing the extension deletes it.
+
+## Pro: what changes
+
+### Buying Pro
+
+Pro is sold by **Polar** (polar.sh), which acts as merchant of record. Checkout happens on Polar’s website, not inside the extension and not through Google. Polar collects your email address, payment details and billing information under its own privacy policy. The extension never sees your payment details.
+
+### Checking your license
+
+When you enter a license key, and about once a day afterwards, the extension sends these to Polar’s license API (`api.polar.sh`):
+
+- your license key
+- the seller’s public Polar organization identifier
+- if your key has an activation limit, the fixed label “X API Usage Tracker (Chrome)” and afterwards the activation identifier Polar issued for this browser (also sent when you remove the key, to free the seat)
+
+No usage data, cookies or X account information is sent to Polar. Polar’s reply includes the name and email address you gave at checkout; the extension discards them and stores only the key, its activation identifier, whether it is valid, and when it was last checked. The key is stored in `chrome.storage` on your device.
+
+### Alerts
+
+- **Desktop notifications** are created locally by Chrome. Nothing is sent anywhere.
+- **Slack or Discord webhook (optional).** If you enter a webhook URL, each alert is sent to that URL: a short message containing the alert text (for example your spend, cap and balance figures) and your developer account name. It goes only to the Slack or Discord webhook you supplied. Only `hooks.slack.com` and Discord webhook URLs are accepted.
 
 ## What we do not do
 
 - We do not operate a backend server for this extension.
-- We do not send your usage data, cookies, or browsing activity to the extension author or any third party.
+- We do not send your usage data, cookies, or browsing activity to the extension author. The only third parties that ever receive anything are Polar (your license key, as described above) and, if you set one up, your own Slack or Discord webhook.
 - We do not include analytics, advertising, or tracking SDKs.
 - We do not sell or transfer user data.
 - We do not use remote code; all JavaScript ships inside the extension package.
 
-Network requests go only to `https://console.x.com/*` so the extension can read your usage from the Developer Console while you are logged in. X’s own privacy practices apply to data X processes on their servers.
+Network requests go to `https://console.x.com/*` to read your usage, to `https://api.polar.sh` to check a Pro license key, and to a Slack or Discord webhook only if you add one. Each of those services applies its own privacy practices to data it processes.
+
+## Limited use
+
+The extension’s use of information received from the X Developer Console adheres to the Chrome Web Store User Data Policy, including the Limited Use requirements. Data is used only to provide the features described here.
 
 ## Permissions
 
 | Permission | Why |
 |---|---|
-| `storage` | Cache usage state locally for the badge and popup |
+| `storage` | Cache usage state, daily history, alert settings and the Pro license locally |
 | `cookies` | Detect a signed-in X session (`auth_token`, `twid`) and read `ct0` for CSRF on console API calls |
 | `alarms` | Refresh usage on a timer (~every 3 minutes) |
 | Host: `https://console.x.com/*` | Call Developer Console usage/billing APIs |
+| Optional: `notifications` | Pro desktop alerts. Requested only when you turn them on |
+| Optional host: `https://hooks.slack.com/*`, `https://discord.com/api/webhooks/*` | Pro webhook alerts. Requested only when you save a webhook URL |
+
+Optional permissions can be withdrawn at any time from the extension’s details page in Chrome.
 
 ## Contact
 

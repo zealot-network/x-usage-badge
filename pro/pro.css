@@ -1,0 +1,273 @@
+/* Pro section styles. Uses the popup's tokens (--text, --surface, --border…),
+   which popup.html and history.html both define. */
+
+/* Flex and grid rules below would otherwise override the hidden attribute. */
+#pro-slot [hidden] {
+  display: none !important;
+}
+
+.pro-lines {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.pro-lines li {
+  font-size: 11px;
+  line-height: 1.45;
+  letter-spacing: -0.01em;
+  color: var(--text-85);
+}
+
+.pro-lines li + li {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(10, 10, 10, 0.06);
+}
+
+.pro-lines li:first-child {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.pro-muted {
+  margin-top: 8px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+}
+
+.pro-chart {
+  margin: 0 -2px 8px;
+}
+
+.pro-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.pro-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pro-row .extra-sub {
+  margin-top: 0;
+  line-height: 1.5;
+}
+
+.pro-row .extra-sub span {
+  display: block;
+  white-space: nowrap;
+}
+
+.pro-btn {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border-btn);
+  border-radius: 999px;
+  padding: 4px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.pro-btn:hover {
+  background: rgba(10, 10, 10, 0.05);
+  border-color: rgba(10, 10, 10, 0.4);
+}
+
+.pro-btn:focus-visible,
+.pro-input:focus-visible,
+.pro-check input:focus-visible,
+.pro-details summary:focus-visible,
+.pro-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.pro-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.pro-btn-primary {
+  width: 100%;
+  padding: 7px 14px;
+  font-size: 10px;
+  color: #ffffff;
+  background: var(--text);
+  border-color: var(--text);
+}
+
+.pro-btn-primary:hover {
+  background: var(--text);
+  opacity: 0.85;
+}
+
+.pro-features {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+}
+
+.pro-features li {
+  position: relative;
+  padding-left: 12px;
+  font-size: 11px;
+  line-height: 1.5;
+  letter-spacing: -0.01em;
+  color: var(--text-85);
+}
+
+.pro-features li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 7px;
+  width: 4px;
+  height: 4px;
+  background: var(--accent);
+}
+
+.pro-price {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.pro-field {
+  display: block;
+  margin-top: 10px;
+}
+
+.pro-field > span {
+  display: block;
+  margin-bottom: 4px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.pro-input {
+  width: 100%;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-btn);
+  border-radius: 0;
+  padding: 5px 7px;
+}
+
+.pro-inline {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+
+.pro-inline .pro-input {
+  flex: 1 1 auto;
+}
+
+.pro-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 6px;
+  font-size: 11px;
+  letter-spacing: -0.01em;
+  color: var(--text-85);
+  cursor: pointer;
+}
+
+.pro-check input {
+  margin: 0;
+  accent-color: var(--text);
+}
+
+.pro-details {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(10, 10, 10, 0.06);
+}
+
+.pro-details summary {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.pro-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.pro-status {
+  min-height: 14px;
+  margin-top: 8px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+}
+
+.pro-status.is-error {
+  color: #b91c1c;
+}
+
+.pro-status.is-ok {
+  color: #15803d;
+}
+
+.pro-license {
+  margin-top: 10px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pro-link {
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: var(--text-muted);
+  background: none;
+  border: none;
+  padding: 0;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.pro-link:hover {
+  color: var(--text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pro-btn {
+    transition: none;
+  }
+}

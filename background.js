@@ -15,6 +15,8 @@
 // to detect sign-in, ct0 for CSRF).
 // Requests send credentials: "include" and x-csrf-token from the ct0 cookie.
 
+import { handleProMessage, initProRuntime, maybeRecheckLicense, runProCycle } from "./pro/runtime.js";
+
 const DEBUG = false;
 const dbg = (...args) => { if (DEBUG) console.log("[X API Usage Tracker]", ...args); };
 
@@ -765,6 +767,13 @@ async function doFetchUsage(force = false) {
       lastError: null,
       errorCode: null,
     });
+
+    // Pro work (history, alerts) must never take the badge down with it.
+    try {
+      await runProCycle({ state: parsed, spend, eventUsage, now: Date.now() });
+    } catch (e) {
+      dbg("pro cycle failed:", e);
+    }
   } catch (err) {
     console.error("[X API Usage Tracker] fetch error:", err);
     let errorCode = "unknown";
@@ -844,10 +853,22 @@ chrome.alarms.get("refreshUsage").then((existing) => {
   if (!existing) chrome.alarms.create("refreshUsage", { periodInMinutes: 3 });
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "refreshUsage") fetchUsageAndUpdate();
+  if (alarm.name !== "refreshUsage") return;
+  fetchUsageAndUpdate();
+  maybeRecheckLicense(Date.now()).catch((e) => dbg("license recheck failed:", e));
 });
 
+initProRuntime();
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const pro = handleProMessage(msg, Date.now());
+  if (pro) {
+    pro.then(sendResponse).catch((e) => {
+      dbg("pro message failed:", e);
+      sendResponse({ ok: false, message: "Something went wrong. Try again." });
+    });
+    return true;
+  }
   if (msg?.type === "GET_USAGE_STATE") {
     chrome.storage.local
       .get("usageState")

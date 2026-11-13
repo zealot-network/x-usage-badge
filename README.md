@@ -27,6 +27,12 @@ The badge shows how close you are to trouble — typically billing-cycle spend v
 - Plan pill (e.g. Pay Per Use)
 - Billing-cycle end date with a live countdown
 
+**Pro (optional one-time purchase)**
+- Alerts: desktop notifications and Slack/Discord webhooks for spend-cap thresholds, low or empty balance, expiring free credits and spend spikes
+- Forecast: daily burn rate, projected cycle spend, and when credits run out
+- History: daily spend kept beyond the Console's 30 days, with a chart and CSV export
+- Unlocked with a Polar license key. Pro stays hidden until `pro/config.js` holds the seller's Polar organization ID and checkout link
+
 **Error handling**
 - If your X session has expired or you aren't signed in, the popup guides you to console.x.com and back with a one-click Refresh
 
@@ -52,6 +58,8 @@ The extension reads the same cookie-authenticated console APIs that power the De
 - `GET /api/credits/pricing` — per-event unit prices for cost estimates
 
 - `background.js` — service worker, single source of truth. Polls every 3 minutes plus on-demand.
+- `pro/` — the Pro tier. Pure, tested modules (`history`, `forecast`, `alerts`, `chart`, `license`) plus `runtime.js` (service-worker side) and `popup-pro.js` (popup section). Run the tests with `node --test tests/*.test.mjs`.
+- `history.html` — full-page spend history and CSV download (Pro).
 - `popup.html` / `popup.js` — the UI. Light xAI-inspired chrome (off-white, not the black Claude/Cursor popups).
 
 Auth uses your existing X session cookies on `console.x.com` (`auth_token` or `twid` to detect sign-in, `ct0` for CSRF). No token pasting required — just stay signed in to the console in Chrome.
@@ -88,7 +96,7 @@ There's no build step. Edit the files in place and reload the extension at `chro
 To package for the Chrome Web Store:
 
 ```bash
-zip -r ../x-usage-badge.zip . -x "*.DS_Store" -x "__MACOSX/*" -x ".git/*" -x ".tmp/*"
+zip -r ../x-api-usage-tracker.zip . -x "*.DS_Store" -x "__MACOSX/*" -x ".git/*" -x ".tmp/*" -x "tests/*"
 ```
 
 ## Smoke test

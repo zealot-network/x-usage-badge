@@ -1,5 +1,7 @@
 // popup.js — Reads UsageState from storage and renders the popup UI.
 
+import { initPro, updatePro } from "./pro/popup-pro.js";
+
 const DEFAULT_STATE = {
   account: {
     id: null,
@@ -469,6 +471,8 @@ function render(state) {
     if (eventsEl) eventsEl.style.display = "none";
   }
 
+  updatePro(state, { hidden: showPrompt });
+
   $("meta-label").textContent = formatLastUpdated(state.lastUpdated);
 }
 
@@ -514,6 +518,7 @@ async function loadAndRender() {
 
 document.addEventListener("DOMContentLoaded", () => {
   loadAndRender();
+  initPro(document.getElementById("pro-slot"));
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === "local" && changes.usageState) {

@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Spend history · X API Usage Tracker</title>
+  <style>
+    @font-face {
+      font-family: "Inter";
+      src: url("fonts/Inter-Regular.woff2") format("woff2");
+      font-weight: 400;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "Inter";
+      src: url("fonts/Inter-Medium.woff2") format("woff2");
+      font-weight: 500;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "JetBrains Mono";
+      src: url("fonts/JetBrainsMono-Regular.woff2") format("woff2");
+      font-weight: 400;
+      font-display: swap;
+    }
+
+    /* Same tokens as the popup, so the Pro components look identical here. */
+    :root {
+      --bg: #E1E4E8;
+      --surface: #FFFFFF;
+      --border: rgba(10, 10, 10, 0.12);
+      --border-btn: rgba(10, 10, 10, 0.25);
+      --text: #0A0A0A;
+      --text-85: rgba(10, 10, 10, 0.85);
+      --text-muted: rgba(10, 10, 10, 0.6);
+      --orange: #FF6308;
+      --focus: #3B82F6;
+      --accent: #FF6308;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --track: rgba(10, 10, 10, 0.08);
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", "SF Mono", Menlo, ui-monospace, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font-sans);
+      font-size: 14px;
+      color: var(--text);
+      background: var(--bg);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    main {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 40px 24px 64px;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-85);
+    }
+
+    h1 {
+      margin-top: 8px;
+      font-size: 30px;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+      text-wrap: balance;
+    }
+
+    .lede {
+      margin-top: 8px;
+      max-width: 62ch;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 1px;
+      margin-top: 28px;
+      background: var(--border);
+      border: 1px solid var(--border);
+    }
+
+    .stat {
+      padding: 14px 16px;
+      background: var(--surface);
+    }
+
+    .stat-label {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+
+    .stat-value {
+      margin-top: 4px;
+      font-family: var(--font-mono);
+      font-size: 20px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .panel {
+      margin-top: 16px;
+      padding: 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .panel-title {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .range {
+      display: flex;
+      gap: 6px;
+    }
+
+    .pro-btn[aria-pressed="true"] {
+      color: #ffffff;
+      background: var(--text);
+      border-color: var(--text);
+    }
+
+    #chart svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      padding: 7px 10px;
+      text-align: right;
+      white-space: nowrap;
+      border-bottom: 1px solid rgba(10, 10, 10, 0.07);
+    }
+
+    th:first-child, td:first-child { text-align: left; }
+
+    thead th {
+      font-size: 10px;
+      font-weight: 400;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      border-bottom-color: var(--border-btn);
+    }
+
+    tbody th {
+      font-weight: 400;
+      color: var(--text-85);
+    }
+
+    .empty {
+      padding: 24px 0 8px;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+
+    .foot {
+      margin-top: 20px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.04em;
+      line-height: 1.6;
+      color: var(--text-muted);
+    }
+  </style>
+  <link rel="stylesheet" href="pro/pro.css" />
+</head>
+<body>
+  <main>
+    <div class="eyebrow">X API Usage Tracker · Pro</div>
+    <h1>Spend history</h1>
+    <p class="lede" id="lede">Daily X API spend and usage recorded by the extension. This data is stored only in this browser.</p>
+
+    <div id="locked" class="panel" hidden>
+      <div class="panel-title">Pro feature</div>
+      <p class="empty">Spend history and CSV export are part of Pro. Open the extension popup to unlock it.</p>
+    </div>
+
+    <div id="content" hidden>
+      <div class="stats" id="stats"></div>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div class="panel-title">Daily spend</div>
+          <div class="range" role="group" aria-label="Chart range">
+            <button class="pro-btn" type="button" data-days="30" aria-pressed="false">30 days</button>
+            <button class="pro-btn" type="button" data-days="90" aria-pressed="true">90 days</button>
+            <button class="pro-btn" type="button" data-days="365" aria-pressed="false">1 year</button>
+          </div>
+        </div>
+        <div id="chart"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div class="panel-title">By day</div>
+          <button class="pro-btn" type="button" id="download">Download CSV</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Date (UTC)</th>
+                <th scope="col">Spend</th>
+                <th scope="col">Posts</th>
+                <th scope="col">Users</th>
+                <th scope="col">All events</th>
+                <th scope="col">Balance</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <p class="empty" id="empty" hidden>No history yet. The extension records a day's spend each time it refreshes, so check back tomorrow.</p>
+      </section>
+
+      <p class="foot">Unofficial. Not affiliated with X Corp. Figures come from the X Developer Console and may lag it by a few minutes. The CSV contains every recorded day, including all event types.</p>
+    </div>
+  </main>
+  <script type="module" src="pro/history-page.js"></script>
+</body>
+</html>

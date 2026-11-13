@@ -1,0 +1,429 @@
+// Pro section of the popup: the upgrade card for free users, and the forecast,
+// history chart and alert settings once a license is active.
+//
+// The section's skeleton (including the settings form) is built once per Pro
+// status, and only the data parts are refreshed afterwards, so the popup's
+// periodic re-render never wipes out something the user is typing.
+
+import { renderSpendChart } from "./chart.js";
+import { STORAGE_KEYS as K } from "./config.js";
+import { deriveForecast, totalBalance, utcDay, webhookTarget } from "./derive.js";
+import { describeForecast } from "./forecast.js";
+import { historyRows, summarizeHistory } from "./history.js";
+import { formatShortDate, formatUsd } from "./rewards.js";
+
+const CHART_DAYS = 30;
+
+let slot = null;
+let status = null;
+let lastState = null;
+
+function send(msg) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(msg, (resp) => {
+        if (chrome.runtime.lastError) resolve(null);
+        else resolve(resp ?? null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function el(tag, props = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v == null) continue;
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k in node) node[k] = v;
+    else node.setAttribute(k, v);
+  }
+  for (const c of [].concat(children)) if (c) node.append(c);
+  return node;
+}
+
+function card(children) {
+  const pips = ["tl", "tr", "bl", "br"].map((p) => el("span", { class: `pip pip-${p}`, "aria-hidden": "true" }));
+  return el("div", { class: "extra-section" }, [...pips, ...[].concat(children)]);
+}
+
+function setStatus(node, text, kind) {
+  node.textContent = text || "";
+  node.classList.toggle("is-error", kind === "error");
+  node.classList.toggle("is-ok", kind === "ok");
+}
+
+// ─── Free: upgrade card ─────────────────────────────────────────────────────
+
+function buildUpgrade(announce) {
+  const msg = el("div", { class: "pro-status", role: "status" });
+  if (announce) setStatus(msg, announce, "ok");
+  const input = el("input", {
+    class: "pro-input",
+    type: "text",
+    placeholder: "License key",
+    autocomplete: "off",
+    spellcheck: false,
+    "aria-label": "License key",
+  });
+  const activateBtn = el("button", { class: "pro-btn", type: "button", text: "Activate" });
+
+  let busy = false;
+  const activate = async () => {
+    // One check at a time: a second request could claim a second seat.
+    if (busy) return;
+    const key = input.value.trim();
+    if (!key) {
+      setStatus(msg, "Paste the license key from your purchase email.", "error");
+      return;
+    }
+    busy = true;
+    activateBtn.disabled = true;
+    input.readOnly = true;
+    setStatus(msg, "Checking key…");
+    const resp = await send({ type: "PRO_ACTIVATE", key });
+    busy = false;
+    activateBtn.disabled = false;
+    input.readOnly = false;
+    if (!resp) {
+      setStatus(msg, "Couldn't check the key. Try again.", "error");
+      return;
+    }
+    if (resp.ok) {
+      status = resp.status;
+      build({ announce: resp.message });
+      return;
+    }
+    setStatus(msg, resp.message, "error");
+  };
+  activateBtn.addEventListener("click", activate);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.repeat) activate();
+  });
+
+  const buy = el("button", {
+    class: "pro-btn pro-btn-primary",
+    type: "button",
+    text: `Get Pro · ${status.price} once`,
+  });
+  buy.addEventListener("click", () => chrome.tabs.create({ url: status.checkoutUrl }));
+
+  // A key is stored but Pro is locked: say why instead of showing a bare sales card.
+  const unverified = status.licenseStatus === "active";
+  const lapsed =
+    status.licenseStatus === "invalid"
+      ? el("div", {
+          class: "pro-status is-error",
+          text: `Key ${status.licenseDisplay} is not valid right now. Enter it again, or a new key, to restore Pro.`,
+        })
+      : unverified
+        ? el("div", {
+            class: "pro-status is-error",
+            text: `Key ${status.licenseDisplay} is saved but could not be re-checked for two weeks. Pro returns after the next successful check; go online and reopen this popup.`,
+          })
+        : null;
+
+  return [
+    el("div", { class: "horizon" }),
+    el("div", { class: "mono-tag", text: "[ Pro ]" }),
+    card([
+      el("div", { class: "extra-header" }, [
+        el("span", { class: "extra-label", text: "Unlock Pro" }),
+        el("span", { class: "pro-price", text: "One-time payment" }),
+      ]),
+      el("ul", { class: "pro-features" }, [
+        el("li", { text: "Alerts before you hit your cap or run out of credits" }),
+        el("li", { text: "Forecast: when credits run out at your current pace" }),
+        el("li", { text: "Spend history beyond 30 days, with CSV export" }),
+        el("li", { text: "Alerts to Slack or Discord through your own webhook" }),
+      ]),
+      status.checkoutUrl && !unverified ? buy : null,
+      lapsed,
+      el("label", { class: "pro-field" }, [
+        el("span", { text: "Already bought? Enter your key" }),
+        el("div", { class: "pro-inline" }, [input, activateBtn]),
+      ]),
+      msg,
+      el("div", {
+        class: "pro-muted",
+        text: "Sold by Polar, not Google. Your key is sent to Polar to check it.",
+      }),
+    ]),
+  ];
+}
+
+// ─── Pro: forecast, history, alerts ─────────────────────────────────────────
+
+function buildActive(announce) {
+  const forecastLines = el("ul", { class: "pro-lines", id: "pro-forecast-lines" });
+  const chart = el("div", { class: "pro-chart", id: "pro-chart" });
+  const historyMeta = el("div", { class: "extra-sub", id: "pro-history-meta" });
+  const openHistory = el("button", { class: "pro-btn", type: "button", text: "History & CSV" });
+  openHistory.addEventListener("click", () => chrome.tabs.create({ url: chrome.runtime.getURL("history.html") }));
+
+  return [
+    el("div", { class: "horizon" }),
+    el("div", { class: "mono-tag", text: "[ Forecast ]" }),
+    card([forecastLines]),
+    el("div", { class: "horizon" }),
+    el("div", { class: "mono-tag", text: "[ History ]" }),
+    card([chart, el("div", { class: "pro-row" }, [historyMeta, openHistory])]),
+    el("div", { class: "horizon" }),
+    el("div", { class: "mono-tag", text: "[ Alerts ]" }),
+    buildAlerts(announce),
+  ];
+}
+
+function buildAlerts(announce) {
+  const s = status.settings;
+  const msg = el("div", { class: "pro-status", role: "status" });
+
+  const pill = el("span", { class: "pill" });
+  const notifyBtn = el("button", { class: "pro-btn", type: "button", text: "Turn on notifications" });
+  const notifyRow = el("div", { class: "pro-actions" }, [notifyBtn]);
+  const summary = el("div", { class: "extra-detail" });
+
+  const paintHeader = () => {
+    const on = status.settings.enabled && (status.notifications || status.webhookAllowed);
+    pill.textContent = on ? "ON" : "OFF";
+    pill.className = `pill ${on ? "pill-on" : "pill-off"}`;
+    notifyRow.hidden = status.notifications;
+    const where = [status.notifications ? "desktop" : null, status.webhookAllowed ? "webhook" : null].filter(Boolean);
+    summary.textContent = !status.settings.enabled
+      ? "Alerts are switched off."
+      : where.length
+        ? `Sending to ${where.join(" and ")}. The toolbar badge still turns red either way.`
+        : "Turn on notifications or add a webhook to receive alerts.";
+    if (status.settings.enabled && status.settings.webhookUrl && !status.webhookAllowed) {
+      summary.textContent += " A webhook is saved, but Chrome has not been allowed to reach it: press Save in Alert settings to allow it.";
+    }
+  };
+
+  notifyBtn.addEventListener("click", async () => {
+    // Must run directly in the click: Chrome only shows the prompt from a user
+    // gesture. The popup may close while the prompt is open; the grant still
+    // applies and shows the next time the popup opens.
+    let granted = false;
+    try {
+      granted = await chrome.permissions.request({ permissions: ["notifications"] });
+    } catch {
+      granted = false;
+    }
+    status.notifications = granted;
+    paintHeader();
+    setStatus(msg, granted ? "Notifications are on." : "Notifications were not allowed.", granted ? "ok" : "error");
+  });
+
+  const enabled = el("input", { type: "checkbox", checked: s.enabled });
+  const thresholds = el("input", { class: "pro-input", type: "text", value: s.spendThresholds.join(", "), inputMode: "numeric" });
+  const lowBalance = el("input", { class: "pro-input", type: "number", min: "0", step: "1", value: String(s.lowBalanceUsd) });
+  const outOfCredits = el("input", { type: "checkbox", checked: s.outOfCredits });
+  const overCap = el("input", { type: "checkbox", checked: s.overCap });
+  const forecast = el("input", { type: "checkbox", checked: s.forecastCapWarning });
+  const spikes = el("input", { type: "checkbox", checked: s.spikeMultiplier > 0 });
+  const expiry = el("input", { type: "checkbox", checked: s.freeCreditExpiryDays > 0 });
+  const webhook = el("input", {
+    class: "pro-input",
+    type: "url",
+    value: s.webhookUrl,
+    placeholder: "https://hooks.slack.com/services/…",
+    autocomplete: "off",
+    spellcheck: false,
+  });
+
+  const check = (input, label) => el("label", { class: "pro-check" }, [input, el("span", { text: label })]);
+
+  const save = el("button", { class: "pro-btn", type: "button", text: "Save" });
+  const test = el("button", { class: "pro-btn", type: "button", text: "Send test" });
+
+  save.addEventListener("click", async () => {
+    const url = webhook.value.trim();
+    const target = url ? webhookTarget(url) : null;
+    if (url && !target) {
+      setStatus(msg, "Webhook must be a Slack or Discord webhook URL.", "error");
+      return;
+    }
+    // Accept "50, 80, 100", "50% 80%" and "50;80": anything that reads as numbers.
+    const tokens = thresholds.value.split(/[\s,;]+/).filter(Boolean);
+    const parsed = tokens.map((t) => parseFloat(t)).filter((n) => Number.isFinite(n) && n >= 1 && n <= 500);
+    if (tokens.length && parsed.length !== tokens.length) {
+      setStatus(msg, "Thresholds must be percentages between 1 and 500, such as 50, 80, 100.", "error");
+      return;
+    }
+    const prev = status.settings;
+    const settings = {
+      enabled: enabled.checked,
+      spendThresholds: parsed,
+      lowBalanceUsd: Number(lowBalance.value),
+      outOfCredits: outOfCredits.checked,
+      overCap: overCap.checked,
+      forecastCapWarning: forecast.checked,
+      // Keep the stored multiplier and notice period when re-enabling.
+      spikeMultiplier: spikes.checked ? prev.spikeMultiplier || 3 : 0,
+      freeCreditExpiryDays: expiry.checked ? prev.freeCreditExpiryDays || 7 : 0,
+      webhookUrl: url,
+    };
+    save.disabled = true;
+    // Save first, then ask for host access: if the permission prompt closes
+    // the popup, the settings are already stored.
+    const pending = send({ type: "PRO_SAVE_SETTINGS", settings });
+    let hostGranted = true;
+    if (target) {
+      try {
+        hostGranted = await chrome.permissions.request({ origins: [target.pattern] });
+      } catch {
+        hostGranted = false;
+      }
+    }
+    await pending;
+    const fresh = await send({ type: "PRO_GET" });
+    save.disabled = false;
+    if (!fresh) {
+      setStatus(msg, "Couldn't save. Try again.", "error");
+      return;
+    }
+    status = fresh;
+    thresholds.value = status.settings.spendThresholds.join(", ");
+    lowBalance.value = String(status.settings.lowBalanceUsd);
+    paintHeader();
+    if (target && !hostGranted) {
+      setStatus(msg, `Saved, but ${target.name} access was not allowed, so webhook alerts are off.`, "error");
+    } else if (!status.settings.spendThresholds.length) {
+      setStatus(msg, "Saved. Spend cap threshold alerts are off.", "ok");
+    } else {
+      setStatus(msg, "Saved.", "ok");
+    }
+  });
+
+  test.addEventListener("click", async () => {
+    test.disabled = true;
+    setStatus(msg, "Sending…");
+    const resp = await send({ type: "PRO_TEST_ALERT" });
+    test.disabled = false;
+    if (!resp?.ok) {
+      setStatus(msg, resp?.message || "Couldn't send a test alert.", "error");
+      return;
+    }
+    const webhookFailed = resp.webhookConfigured && !resp.webhooked;
+    if (webhookFailed) {
+      const also = resp.notified ? "Desktop notification sent. " : "";
+      setStatus(msg, `${also}The webhook did not accept the test message. Check the URL.`, "error");
+    } else if (resp.notified || resp.webhooked) {
+      const parts = [resp.notified ? "desktop notification" : null, resp.webhooked ? "webhook" : null].filter(Boolean);
+      setStatus(msg, `Test sent: ${parts.join(" and ")}.`, "ok");
+    } else {
+      setStatus(msg, "Nothing to send to yet. Turn on notifications or save a webhook first.", "error");
+    }
+  });
+
+  const remove = el("button", { class: "pro-link", type: "button", text: "Remove key" });
+  let armed = false;
+  remove.addEventListener("click", async () => {
+    // Two clicks: removing the key locks Pro on this browser.
+    if (!armed) {
+      armed = true;
+      remove.textContent = "Click again to remove";
+      return;
+    }
+    const resp = await send({ type: "PRO_REMOVE_LICENSE" });
+    if (resp) {
+      status = resp;
+      build({ announce: "Key removed from this browser." });
+    }
+  });
+
+  paintHeader();
+
+  if (announce) setStatus(msg, announce, "ok");
+
+  return card([
+    el("div", { class: "extra-header" }, [el("span", { class: "extra-label", text: "Alerts" }), pill]),
+    summary,
+    notifyRow,
+    el("details", { class: "pro-details" }, [
+      el("summary", { text: "Alert settings" }),
+      check(enabled, "Alerts on"),
+      el("label", { class: "pro-field" }, [el("span", { text: "Spend cap thresholds (%)" }), thresholds]),
+      el("label", { class: "pro-field" }, [el("span", { text: "Low balance warning ($, 0 = off)" }), lowBalance]),
+      check(outOfCredits, "Out of credits"),
+      check(overCap, "Over spend cap"),
+      check(forecast, "On pace to hit the cap"),
+      check(spikes, "Unusual spend spike"),
+      check(expiry, "Free credits about to expire"),
+      el("label", { class: "pro-field" }, [el("span", { text: "Slack or Discord webhook (optional)" }), webhook]),
+      el("div", { class: "pro-actions" }, [save, test]),
+    ]),
+    msg,
+    el("div", { class: "pro-license" }, [el("span", { text: `Pro · key ${status.licenseDisplay || ""}` }), remove]),
+  ]);
+}
+
+async function refreshData() {
+  if (!slot || !status?.active || !lastState) return;
+  const linesEl = slot.querySelector("#pro-forecast-lines");
+  if (!linesEl) return;
+
+  const stored = await new Promise((resolve) => chrome.storage.local.get(K.history, resolve));
+  const history = stored?.[K.history];
+  const now = Date.now();
+  const today = utcDay(now);
+  const state = lastState;
+
+  const forecast = deriveForecast(state, history, now);
+  const lines = describeForecast(forecast, { capUsd: state.spend?.limitUsd ?? null, balanceUsd: totalBalance(state) });
+  linesEl.replaceChildren(
+    ...(lines.length
+      ? lines.map((text) => el("li", { text }))
+      : [el("li", { text: "Not enough spend history yet. A forecast appears after a day or two of usage." })])
+  );
+
+  const rows = historyRows(history, { to: today }).slice(-CHART_DAYS);
+  // Module output: an SVG string built from numbers and dates it has escaped.
+  slot.querySelector("#pro-chart").innerHTML = renderSpendChart(rows, {
+    today,
+    cycleStart: state.billingCycleStart ?? null,
+    maxBars: CHART_DAYS,
+  });
+
+  // Usage counts are backfilled 30 days but spend only for the current cycle,
+  // so date the total from the first day that actually has a spend figure.
+  const all = summarizeHistory(history, { today, days: 730 });
+  const firstSpend = historyRows(history, { to: today }).find((r) => r.spendUsd != null);
+  slot.querySelector("#pro-history-meta").replaceChildren(
+    ...(firstSpend
+      ? [el("span", { text: `Spend since ${formatShortDate(firstSpend.date)}` }), el("span", { text: `${formatUsd(all.spendUsd)} recorded` })]
+      : [el("span", { text: "No spend history yet" })])
+  );
+}
+
+/**
+ * @param {{ announce?: string }} [opts] announce: a result message to show
+ *   after a rebuild triggered by the user (activation, key removal). Focus is
+ *   moved into the rebuilt section, because the control they used is gone.
+ */
+function build({ announce } = {}) {
+  if (!slot) return;
+  slot.replaceChildren();
+  // Nothing to sell or unlock until the Polar details are filled in.
+  if (!status || (!status.configured && !status.active)) return;
+  slot.append(...(status.active ? buildActive(announce) : buildUpgrade(announce)));
+  if (announce) slot.querySelector("button, input")?.focus();
+  refreshData();
+}
+
+/** Builds the Pro section inside the given element. Call once on load. */
+export async function initPro(container) {
+  slot = container;
+  status = await send({ type: "PRO_GET" });
+  build();
+}
+
+/** Refreshes the forecast and chart for a new usage state. */
+export function updatePro(state, { hidden = false } = {}) {
+  lastState = state;
+  if (!slot) return;
+  slot.hidden = hidden;
+  refreshData();
+}

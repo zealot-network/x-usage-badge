@@ -1,0 +1,311 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  ACTIVATION_LABEL,
+  applyRecheck,
+  checkLicense,
+  emptyLicense,
+  isProActive,
+  maskKey,
+  needsRecheck,
+  normalizeLicense,
+  releaseActivation,
+} from "../pro/license.js";
+
+const DAY = 86400000;
+const NOW = Date.UTC(2026, 10, 13, 12);
+const ORG = "11111111-2222-4333-8444-555555555555";
+const BASE = "https://api.polar.sh";
+const GRACE = { graceMs: 14 * DAY };
+
+// Scripted fetch: each call shifts the next { status, json } and records the request.
+function fakeFetch(responses) {
+  const calls = [];
+  const impl = async (url, init) => {
+    calls.push({ url, init, body: JSON.parse(init.body) });
+    const next = responses.shift();
+    if (!next) throw new Error("unexpected fetch");
+    if (next.throws) throw new TypeError("network down");
+    return {
+      status: next.status,
+      json: async () => {
+        if (next.json === undefined) throw new SyntaxError("not json");
+        return next.json;
+      },
+    };
+  };
+  return { impl, calls };
+}
+
+const opts = (f, extra = {}) => ({ fetchImpl: f.impl, apiBase: BASE, organizationId: ORG, now: NOW, ...extra });
+
+test("valid key with no activation limit unlocks with one request", async () => {
+  const f = fakeFetch([{ status: 200, json: { status: "granted", limit_activations: null, expires_at: null } }]);
+  const r = await checkLicense("  KEY-ABCD-1234  ", opts(f));
+  assert.equal(r.ok, true);
+  assert.equal(r.license.key, "KEY-ABCD-1234");
+  assert.equal(r.license.status, "active");
+  assert.equal(r.license.activationId, null);
+  assert.equal(r.license.validatedAt, NOW);
+  assert.equal(r.license.displayKey, "••••1234");
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].url, `${BASE}/v1/customer-portal/license-keys/validate`);
+  assert.deepEqual(f.calls[0].body, { key: "KEY-ABCD-1234", organization_id: ORG });
+  assert.equal(f.calls[0].init.credentials, "omit");
+  assert.equal(f.calls[0].init.method, "POST");
+});
+
+test("buyer name and email from Polar are never kept", async () => {
+  const f = fakeFetch([
+    { status: 200, json: { status: "granted", customer: { email: "buyer@example.com", name: "A Buyer" } } },
+  ]);
+  const r = await checkLicense("KEY-1", opts(f));
+  assert.equal(JSON.stringify(r).includes("buyer@example.com"), false);
+  assert.equal(JSON.stringify(r).includes("A Buyer"), false);
+});
+
+test("key with an activation limit claims one activation", async () => {
+  const f = fakeFetch([
+    { status: 200, json: { status: "granted", limit_activations: 3 } },
+    { status: 200, json: { id: "act-1" } },
+  ]);
+  const r = await checkLicense("KEY-2", opts(f));
+  assert.equal(r.ok, true);
+  assert.equal(r.license.activationId, "act-1");
+  assert.equal(f.calls[1].url, `${BASE}/v1/customer-portal/license-keys/activate`);
+  assert.deepEqual(f.calls[1].body, { key: "KEY-2", organization_id: ORG, label: ACTIVATION_LABEL });
+});
+
+test("re-check reuses the stored activation and does not claim another", async () => {
+  const f = fakeFetch([{ status: 200, json: { status: "granted", limit_activations: 3 } }]);
+  const previous = { ...emptyLicense(), key: "KEY-2", status: "active", activationId: "act-1", validatedAt: NOW - DAY };
+  const r = await checkLicense("KEY-2", opts(f, { previous }));
+  assert.equal(r.ok, true);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].body.activation_id, "act-1");
+  assert.equal(r.license.activationId, "act-1");
+});
+
+test("a different key never inherits the old key's activation", async () => {
+  const f = fakeFetch([{ status: 200, json: { status: "granted", limit_activations: null } }]);
+  const previous = { ...emptyLicense(), key: "OLD", status: "active", activationId: "act-old", validatedAt: NOW };
+  const r = await checkLicense("NEW", opts(f, { previous }));
+  assert.equal("activation_id" in f.calls[0].body, false);
+  assert.equal(r.license.activationId, null);
+});
+
+test("activation removed on Polar's side is re-claimed", async () => {
+  const f = fakeFetch([
+    { status: 404, json: { detail: "not found" } },
+    { status: 200, json: { status: "granted", limit_activations: 2 } },
+    { status: 200, json: { id: "act-2" } },
+  ]);
+  const previous = { ...emptyLicense(), key: "KEY-3", status: "active", activationId: "gone", validatedAt: NOW - DAY };
+  const r = await checkLicense("KEY-3", opts(f, { previous }));
+  assert.equal(r.ok, true);
+  assert.equal(r.license.activationId, "act-2");
+  assert.equal(f.calls.length, 3);
+});
+
+test("activation limit reached is reported and locks", async () => {
+  const f = fakeFetch([
+    { status: 200, json: { status: "granted", limit_activations: 1 } },
+    { status: 403, json: { detail: "limit reached" } },
+  ]);
+  const r = await checkLicense("KEY-4", opts(f));
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "limit");
+  assert.equal(r.license.status, "invalid");
+  assert.match(r.message, /1 browser,/);
+});
+
+test("unknown, refunded or expired key (404) is rejected", async () => {
+  const f = fakeFetch([{ status: 404, json: {} }]);
+  const r = await checkLicense("NOPE", opts(f));
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "invalid");
+  assert.equal(r.license.status, "invalid");
+  assert.equal(r.license.validatedAt, null);
+});
+
+test("a 422 is a bad request, not a verdict on the key: nothing is stored", async () => {
+  const f = fakeFetch([{ status: 422, json: {} }]);
+  const r = await checkLicense("x", opts(f));
+  assert.equal(r.reason, "network");
+  assert.equal(r.license, undefined);
+});
+
+test("a non-granted status is rejected", async () => {
+  const f = fakeFetch([{ status: 200, json: { status: "revoked" } }]);
+  const r = await checkLicense("KEY-5", opts(f));
+  assert.equal(r.ok, false);
+  assert.equal(r.license.status, "invalid");
+});
+
+test("network failure, server error and non-JSON never produce a license", async () => {
+  for (const response of [{ throws: true }, { status: 500, json: {} }, { status: 200 }, { status: 429, json: {} }]) {
+    const f = fakeFetch([response]);
+    const r = await checkLicense("KEY-6", opts(f));
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, "network");
+    assert.equal(r.license, undefined);
+  }
+});
+
+test("failed activation call for a server error is treated as unreachable", async () => {
+  const f = fakeFetch([
+    { status: 200, json: { status: "granted", limit_activations: 2 } },
+    { status: 503, json: {} },
+  ]);
+  const r = await checkLicense("KEY-7", opts(f));
+  assert.equal(r.reason, "network");
+  assert.equal(r.license, undefined);
+});
+
+test("empty input and missing configuration make no request", async () => {
+  const f = fakeFetch([]);
+  assert.equal((await checkLicense("   ", opts(f))).reason, "bad_input");
+  assert.equal((await checkLicense(null, opts(f))).reason, "bad_input");
+  assert.equal((await checkLicense("x".repeat(201), opts(f))).reason, "bad_input");
+  assert.equal((await checkLicense("KEY", opts(f, { organizationId: "" }))).reason, "not_configured");
+  assert.equal(f.calls.length, 0);
+});
+
+test("trailing slash on the API base is tolerated", async () => {
+  const f = fakeFetch([{ status: 200, json: { status: "granted" } }]);
+  await checkLicense("KEY-8", opts(f, { apiBase: "https://sandbox-api.polar.sh//" }));
+  assert.equal(f.calls[0].url, "https://sandbox-api.polar.sh/v1/customer-portal/license-keys/validate");
+});
+
+test("expiry from Polar is stored and enforced", async () => {
+  const f = fakeFetch([{ status: 200, json: { status: "granted", expires_at: "2026-12-01T00:00:00Z" } }]);
+  const r = await checkLicense("KEY-9", opts(f));
+  assert.equal(r.license.expiresAt, Date.UTC(2026, 11, 1));
+  assert.equal(isProActive(r.license, NOW, GRACE), true);
+  assert.equal(isProActive(r.license, Date.UTC(2026, 11, 1), GRACE), false);
+});
+
+test("isProActive: grace window, clock skew and bad input", () => {
+  const lic = { ...emptyLicense(), key: "K", status: "active", validatedAt: NOW };
+  assert.equal(isProActive(lic, NOW, GRACE), true);
+  assert.equal(isProActive(lic, NOW + 14 * DAY, GRACE), true);
+  assert.equal(isProActive(lic, NOW + 14 * DAY + 1, GRACE), false);
+  assert.equal(isProActive(lic, NOW - 5 * DAY, GRACE), true); // clock moved back
+  assert.equal(isProActive(lic, NaN, GRACE), false);
+  assert.equal(isProActive({ ...lic, status: "invalid" }, NOW, GRACE), false);
+  assert.equal(isProActive({ ...lic, validatedAt: null }, NOW, GRACE), false);
+  assert.equal(isProActive({ status: "active", validatedAt: NOW }, NOW, GRACE), false); // no key
+  assert.equal(isProActive(null, NOW, GRACE), false);
+  assert.equal(isProActive("active", NOW, GRACE), false);
+});
+
+test("needsRecheck: due after the interval, never without a key, still for a rejected key", () => {
+  const cfg = { recheckMs: DAY };
+  const lic = { ...emptyLicense(), key: "K", status: "active", validatedAt: NOW, checkedAt: NOW };
+  assert.equal(needsRecheck(lic, NOW + DAY - 1, cfg), false);
+  assert.equal(needsRecheck(lic, NOW + DAY, cfg), true);
+  assert.equal(needsRecheck(lic, NOW - 1, cfg), true); // clock moved back
+  assert.equal(needsRecheck({ ...lic, checkedAt: null }, NOW, cfg), true);
+  assert.equal(needsRecheck({ ...lic, status: "invalid" }, NOW + DAY - 1, cfg), false);
+  assert.equal(needsRecheck({ ...lic, status: "invalid" }, NOW + 9 * DAY, cfg), true);
+  assert.equal(needsRecheck(emptyLicense(), NOW, cfg), false);
+  assert.equal(needsRecheck(undefined, NOW, cfg), false);
+});
+
+test("applyRecheck: outage keeps the license, rejection replaces it", async () => {
+  const stored = { ...emptyLicense(), key: "K", status: "active", validatedAt: NOW - DAY, checkedAt: NOW - DAY };
+  const outage = applyRecheck(stored, { ok: false, reason: "network", message: "" }, NOW);
+  assert.equal(outage.status, "active");
+  assert.equal(outage.validatedAt, NOW - DAY);
+  assert.equal(outage.checkedAt, NOW);
+  assert.equal(stored.checkedAt, NOW - DAY); // input untouched
+
+  const f = fakeFetch([{ status: 404, json: {} }]);
+  const rejected = applyRecheck(stored, await checkLicense("K", opts(f, { previous: stored })), NOW);
+  assert.equal(rejected.status, "invalid");
+  assert.equal(isProActive(rejected, NOW, GRACE), false);
+});
+
+test("normalizeLicense and maskKey tolerate junk", () => {
+  assert.deepEqual(normalizeLicense(undefined), emptyLicense());
+  assert.deepEqual(normalizeLicense({ key: "   " }), emptyLicense());
+  assert.deepEqual(normalizeLicense({ key: 42, status: "active" }), emptyLicense());
+  const n = normalizeLicense({ key: " K-9999 ", status: "weird", validatedAt: "yesterday", activationId: 7 });
+  assert.equal(n.key, "K-9999");
+  assert.equal(n.status, "none");
+  assert.equal(n.validatedAt, null);
+  assert.equal(n.activationId, null);
+  assert.equal(n.displayKey, "••••9999");
+  assert.equal(maskKey(""), "");
+  assert.equal(maskKey(null), "");
+  assert.equal(maskKey("ab"), "••••ab");
+});
+
+test("background re-check never claims a seat the buyer freed in Polar", async () => {
+  const f = fakeFetch([
+    { status: 404, json: {} }, // stored activation is gone
+    { status: 200, json: { status: "granted", limit_activations: 2 } },
+  ]);
+  const previous = { ...emptyLicense(), key: "KEY-10", status: "active", activationId: "freed", validatedAt: NOW - DAY };
+  const r = await checkLicense("KEY-10", opts(f, { previous, allowActivate: false }));
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "invalid");
+  assert.equal(r.license.activationId, null);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls.some((c) => c.url.endsWith("/activate")), false);
+});
+
+test("a rejected stored key keeps its activation, and reuses it when the key works again", async () => {
+  const previous = { ...emptyLicense(), key: "KEY-11", status: "active", activationId: "act-11", validatedAt: NOW - DAY };
+  const down = fakeFetch([{ status: 200, json: { status: "disabled" } }]);
+  const rejected = await checkLicense("KEY-11", opts(down, { previous, allowActivate: false }));
+  assert.equal(rejected.license.status, "invalid");
+  assert.equal(rejected.license.activationId, "act-11");
+
+  const up = fakeFetch([{ status: 200, json: { status: "granted", limit_activations: 1 } }]);
+  const restored = await checkLicense("KEY-11", opts(up, { previous: rejected.license, allowActivate: false }));
+  assert.equal(restored.ok, true);
+  assert.equal(restored.license.activationId, "act-11");
+  assert.equal(up.calls.length, 1);
+  assert.equal(up.calls[0].body.activation_id, "act-11");
+});
+
+test("a 403 from activate that is not about the limit reads as an invalid key", async () => {
+  const f = fakeFetch([
+    { status: 200, json: { status: "granted", limit_activations: 2 } },
+    { status: 403, json: { detail: "License key is no longer active." } },
+  ]);
+  const r = await checkLicense("KEY-12", opts(f));
+  assert.equal(r.reason, "invalid");
+});
+
+test("applyRecheck: an outage after the grace window does not postpone the next attempt", () => {
+  const stored = { ...emptyLicense(), key: "K", status: "active", validatedAt: NOW - 15 * DAY, checkedAt: NOW - DAY };
+  const outage = { ok: false, reason: "network", message: "" };
+  const lapsed = applyRecheck(stored, outage, NOW, { graceMs: 14 * DAY });
+  assert.equal(lapsed.checkedAt, NOW - DAY);
+  assert.equal(needsRecheck(lapsed, NOW + 180000, { recheckMs: DAY }), true);
+
+  const within = applyRecheck({ ...stored, validatedAt: NOW - DAY }, outage, NOW, { graceMs: 14 * DAY });
+  assert.equal(within.checkedAt, NOW);
+});
+
+test("releaseActivation posts the activation to deactivate and tolerates failure", async () => {
+  const cfg = { apiBase: BASE, organizationId: ORG };
+  const lic = { ...emptyLicense(), key: "KEY-13", status: "active", activationId: "act-13", validatedAt: NOW };
+
+  const ok = fakeFetch([{ status: 204 }]);
+  assert.equal(await releaseActivation(lic, { ...cfg, fetchImpl: ok.impl }), true);
+  assert.equal(ok.calls[0].url, `${BASE}/v1/customer-portal/license-keys/deactivate`);
+  assert.deepEqual(ok.calls[0].body, { key: "KEY-13", organization_id: ORG, activation_id: "act-13" });
+  assert.equal(ok.calls[0].init.credentials, "omit");
+
+  const down = fakeFetch([{ throws: true }]);
+  assert.equal(await releaseActivation(lic, { ...cfg, fetchImpl: down.impl }), false);
+
+  const none = fakeFetch([]);
+  assert.equal(await releaseActivation({ ...lic, activationId: null }, { ...cfg, fetchImpl: none.impl }), false);
+  assert.equal(await releaseActivation(null, { ...cfg, fetchImpl: none.impl }), false);
+  assert.equal(await releaseActivation(lic, { ...cfg, organizationId: "", fetchImpl: none.impl }), false);
+  assert.equal(none.calls.length, 0);
+});
