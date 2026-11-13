@@ -52,7 +52,12 @@ Network requests go to `https://console.x.com/*` to read your usage, to `https:/
 
 ## Limited use
 
-The extension’s use of information received from the X Developer Console adheres to the Chrome Web Store User Data Policy, including the Limited Use requirements. Data is used only to provide the features described here.
+The extension’s use of the data it reads from the X Developer Console complies with the Chrome Web Store User Data Policy, including the Limited Use requirements:
+
+- **Allowed use.** The data is used only to provide the extension’s single purpose: showing your X API usage and credit spend.
+- **Allowed transfer.** Your usage data is not transferred to the extension author. The only transfers are the ones described above, each needed for a feature you chose to use: your license key to Polar, and alert messages to a Slack or Discord webhook you supplied.
+- **No advertising.** The data is never used for advertising, including personalized or interest-based ads, and is never sold.
+- **No human reading.** Nobody, including the extension’s author, reads your data. It is not used to determine creditworthiness or for lending.
 
 ## Permissions
 
