@@ -3,16 +3,7 @@
 // file that touches chrome.*; the logic it calls lives in the pure modules.
 
 import { buildWebhookRequest, evaluateAlerts, normalizeAlertSettings } from "./alerts.js";
-import {
-  LICENSE_GRACE_MS,
-  LICENSE_RECHECK_MS,
-  POLAR_API_BASE,
-  POLAR_CHECKOUT_URL,
-  POLAR_ORGANIZATION_ID,
-  PRO_PRICE_LABEL,
-  STORAGE_KEYS as K,
-  isProConfigured,
-} from "./config.js";
+import { STORAGE_KEYS as K, isProConfigured, proConfig } from "./config.js";
 import { deriveForecast, spendSeries, totalBalance, utcDay, webhookTarget } from "./derive.js";
 import { buildSnapshot, mergeHistory } from "./history.js";
 import {
@@ -37,7 +28,11 @@ function serializeLicenseOp(op) {
   return run;
 }
 
-const polar = () => ({ fetchImpl: fetch, apiBase: POLAR_API_BASE, organizationId: POLAR_ORGANIZATION_ID });
+// Read on every use, so a test (or a config change) is picked up immediately.
+const polar = () => {
+  const c = proConfig();
+  return { fetchImpl: fetch, apiBase: c.apiBase, organizationId: c.organizationId, benefitIds: c.benefitIds };
+};
 
 async function readLicense() {
   const stored = await chrome.storage.local.get(K.license);
@@ -152,7 +147,7 @@ export async function runProCycle({ state, spend, eventUsage, now }) {
   if (switched) writes[K.alertsFired] = {};
   await chrome.storage.local.set(writes);
 
-  if (!isProActive(stored[K.license], now, { graceMs: LICENSE_GRACE_MS })) return;
+  if (!isProActive(stored[K.license], now, { graceMs: proConfig().graceMs })) return;
 
   const settings = normalizeAlertSettings(stored[K.alertSettings]);
   // With nowhere to send them, alerts are not evaluated at all: otherwise they
@@ -188,11 +183,34 @@ export function maybeRecheckLicense(now) {
   if (!isProConfigured()) return Promise.resolve();
   return serializeLicenseOp(async () => {
     const license = await readLicense();
-    if (!needsRecheck(license, now, { recheckMs: LICENSE_RECHECK_MS })) return;
-    const result = await checkLicense(license.key, { ...polar(), now, previous: license, allowActivate: false });
-    await chrome.storage.local.set({
-      [K.license]: applyRecheck(license, result, now, { graceMs: LICENSE_GRACE_MS }),
-    });
+    if (!needsRecheck(license, now, { recheckMs: proConfig().recheckMs })) return;
+    await recheck(license, now);
+  });
+}
+
+async function recheck(license, now) {
+  const result = await checkLicense(license.key, { ...polar(), now, previous: license, allowActivate: false });
+  await chrome.storage.local.set({
+    [K.license]: applyRecheck(license, result, now, { graceMs: proConfig().graceMs }),
+  });
+  return result;
+}
+
+// The popup's "Check again": one request at most per minute, however often it
+// is pressed, and never a second one while a check is already running.
+let lastManualCheckAt = 0;
+
+function recheckNow(now) {
+  return serializeLicenseOp(async () => {
+    const license = await readLicense();
+    if (!license.key || !isProConfigured()) return { ok: false, message: "No key to check.", status: await proStatus(now) };
+    const last = Math.max(lastManualCheckAt, license.checkedAt ?? 0);
+    if (now >= last && now - last < proConfig().manualRecheckMs) {
+      return { ok: false, message: "Checked a moment ago. Try again in a minute.", status: await proStatus(now) };
+    }
+    lastManualCheckAt = now;
+    const result = await recheck(license, now);
+    return { ok: result.ok, message: result.message, status: await proStatus(now) };
   });
 }
 
@@ -204,11 +222,12 @@ async function proStatus(now) {
   const settings = normalizeAlertSettings(stored[K.alertSettings]);
   return {
     configured: isProConfigured(),
-    active: isProActive(license, now, { graceMs: LICENSE_GRACE_MS }),
+    active: isProActive(license, now, { graceMs: proConfig().graceMs }),
     licenseStatus: license.status,
     licenseDisplay: license.displayKey,
-    checkoutUrl: POLAR_CHECKOUT_URL,
-    price: PRO_PRICE_LABEL,
+    checkoutUrl: proConfig().checkoutUrl,
+    portalUrl: proConfig().portalUrl,
+    price: proConfig().priceLabel,
     settings,
     notifications: await hasNotificationPermission(),
     webhookAllowed: settings.webhookUrl ? await hasWebhookPermission(settings.webhookUrl) : false,
@@ -225,7 +244,7 @@ function activate(key, now) {
       await chrome.storage.local.set({ [K.license]: result.license });
       // Start alerts from a clean slate for a newly unlocked install.
       if (current.status !== "active") await chrome.storage.local.remove(K.alertsFired);
-    } else if (result.license && result.reason === "invalid" && result.license.key === current.key) {
+    } else if (result.license && (result.reason === "invalid" || result.reason === "wrong_product") && result.license.key === current.key) {
       // Only a rejection of the key already stored is recorded (a real lapse).
       // A mistyped or over-limit key leaves storage exactly as it was.
       await chrome.storage.local.set({ [K.license]: result.license });
@@ -282,6 +301,8 @@ export function handleProMessage(msg, now) {
       return proStatus(now);
     case "PRO_ACTIVATE":
       return activate(msg.key, now);
+    case "PRO_RECHECK":
+      return recheckNow(now);
     case "PRO_REMOVE_LICENSE":
       return removeLicense(now);
     case "PRO_SAVE_SETTINGS":

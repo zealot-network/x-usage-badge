@@ -139,6 +139,11 @@
   background: var(--accent);
 }
 
+.pro-tax {
+  margin-top: 6px;
+  text-align: center;
+}
+
 .pro-price {
   font-family: var(--font-mono);
   font-size: 10px;

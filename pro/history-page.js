@@ -6,7 +6,7 @@ import { renderSpendChart } from "./chart.js";
 import { STORAGE_KEYS as K } from "./config.js";
 import { utcDay } from "./derive.js";
 import { historyRows, summarizeHistory, toCsv } from "./history.js";
-import { formatShortDate, formatUsd } from "./rewards.js";
+import { formatShortDate, formatUsd } from "./format.js";
 
 const TABLE_LIMIT = 400;
 const $ = (id) => document.getElementById(id);

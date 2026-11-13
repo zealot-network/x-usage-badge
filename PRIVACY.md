@@ -23,17 +23,19 @@ To fulfill that single purpose, the extension:
 
 ### Buying Pro
 
-Pro is sold by **Polar** (polar.sh), which acts as merchant of record. Checkout happens on Polar’s website, not inside the extension and not through Google. Polar collects your email address, payment details and billing information under its own privacy policy. The extension never sees your payment details.
+Pro is a one-time purchase sold by **Polar** (polar.sh), which acts as merchant of record and seller. Checkout happens on Polar’s website, not inside the extension and not through Google. Refunds are available for 14 days, no questions asked. Polar collects your email address, payment details and billing information under its own privacy policy. The extension never sees your payment details.
 
 ### Checking your license
 
-When you enter a license key, and about once a day afterwards, the extension sends these to Polar’s license API (`api.polar.sh`):
+When you enter a license key, about once a day afterwards, and when you press “Check again”, the extension sends these to Polar’s license API (`api.polar.sh`):
 
 - your license key
 - the seller’s public Polar organization identifier
 - if your key has an activation limit, the fixed label “X API Usage Tracker (Chrome)” and afterwards the activation identifier Polar issued for this browser (also sent when you remove the key, to free the seat)
 
-No usage data, cookies or X account information is sent to Polar. Polar’s reply includes the name and email address you gave at checkout; the extension discards them and stores only the key, its activation identifier, whether it is valid, and when it was last checked. The key is stored in `chrome.storage` on your device.
+No usage data, cookies or X account information is sent to Polar. Polar’s reply includes your customer record from checkout (name, email address, billing address and tax ID if you gave one); the extension reads only what it needs to check the key and discards the rest without storing or logging it. It stores only: the key, a masked form of it for display (the last four characters), its activation identifier, whether it is valid, the key’s expiry date if it has one, and when it was last checked. These are kept in `chrome.storage` on your device.
+
+A key bought for a different product from the same seller is refused. Removing the key in the popup deletes it from your device.
 
 ### Alerts
 
@@ -45,7 +47,7 @@ No usage data, cookies or X account information is sent to Polar. Polar’s repl
 - We do not operate a backend server for this extension.
 - We do not send your usage data, cookies, or browsing activity to the extension author. The only third parties that ever receive anything are Polar (your license key, as described above) and, if you set one up, your own Slack or Discord webhook.
 - We do not include analytics, advertising, or tracking SDKs.
-- We do not sell or transfer user data.
+- We do not sell user data, and we do not transfer it except for the two Pro transfers described above, each of which happens only because you chose to use that feature.
 - We do not use remote code; all JavaScript ships inside the extension package.
 
 Network requests go to `https://console.x.com/*` to read your usage, to `https://api.polar.sh` to check a Pro license key, and to a Slack or Discord webhook only if you add one. Each of those services applies its own privacy practices to data it processes.

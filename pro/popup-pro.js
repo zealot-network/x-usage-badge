@@ -10,7 +10,7 @@ import { STORAGE_KEYS as K } from "./config.js";
 import { deriveForecast, totalBalance, utcDay, webhookTarget } from "./derive.js";
 import { describeForecast } from "./forecast.js";
 import { historyRows, summarizeHistory } from "./history.js";
-import { formatShortDate, formatUsd } from "./rewards.js";
+import { formatShortDate, formatUsd } from "./format.js";
 
 const CHART_DAYS = 30;
 
@@ -76,7 +76,7 @@ function buildUpgrade(announce) {
     if (busy) return;
     const key = input.value.trim();
     if (!key) {
-      setStatus(msg, "Paste the license key from your purchase email.", "error");
+      setStatus(msg, "Paste your license key. It is shown after checkout and on your Polar purchases page.", "error");
       return;
     }
     busy = true;
@@ -110,8 +110,29 @@ function buildUpgrade(announce) {
   });
   buy.addEventListener("click", () => chrome.tabs.create({ url: status.checkoutUrl }));
 
+  // The buyer's purchases page on Polar: keys are shown there and seats freed.
+  const manage = status.portalUrl ? el("button", { class: "pro-link", type: "button", text: "Manage purchase" }) : null;
+  manage?.addEventListener("click", () => chrome.tabs.create({ url: status.portalUrl }));
+
   // A key is stored but Pro is locked: say why instead of showing a bare sales card.
   const unverified = status.licenseStatus === "active";
+  const recheck = el("button", { class: "pro-btn", type: "button", text: "Check again" });
+  recheck.addEventListener("click", async () => {
+    recheck.disabled = true;
+    setStatus(msg, "Checking key…");
+    const resp = await send({ type: "PRO_RECHECK" });
+    recheck.disabled = false;
+    if (!resp) {
+      setStatus(msg, "Couldn't check the key. Try again.", "error");
+      return;
+    }
+    status = resp.status;
+    if (status.active) {
+      build({ announce: "Pro is unlocked again." });
+      return;
+    }
+    setStatus(msg, resp.message, "error");
+  });
   const lapsed =
     status.licenseStatus === "invalid"
       ? el("div", {
@@ -119,10 +140,13 @@ function buildUpgrade(announce) {
           text: `Key ${status.licenseDisplay} is not valid right now. Enter it again, or a new key, to restore Pro.`,
         })
       : unverified
-        ? el("div", {
-            class: "pro-status is-error",
-            text: `Key ${status.licenseDisplay} is saved but could not be re-checked for two weeks. Pro returns after the next successful check; go online and reopen this popup.`,
-          })
+        ? el("div", {}, [
+            el("div", {
+              class: "pro-status is-error",
+              text: `Key ${status.licenseDisplay} is saved but could not be re-checked for two weeks, so Pro is paused. Go online and check again.`,
+            }),
+            el("div", { class: "pro-actions" }, [recheck]),
+          ])
         : null;
 
   return [
@@ -140,6 +164,9 @@ function buildUpgrade(announce) {
         el("li", { text: "Alerts to Slack or Discord through your own webhook" }),
       ]),
       status.checkoutUrl && !unverified ? buy : null,
+      status.checkoutUrl && !unverified
+        ? el("div", { class: "pro-muted pro-tax", text: "Tax may be added at checkout. 14-day refund, no questions asked." })
+        : null,
       lapsed,
       el("label", { class: "pro-field" }, [
         el("span", { text: "Already bought? Enter your key" }),
@@ -148,8 +175,9 @@ function buildUpgrade(announce) {
       msg,
       el("div", {
         class: "pro-muted",
-        text: "Sold by Polar, not Google. Your key is sent to Polar to check it.",
+        text: "Sold by Polar, not Google. Your key is shown after checkout and on your Polar purchases page; it is sent to Polar to check it.",
       }),
+      manage ? el("div", { class: "pro-license" }, [el("span", { text: "Bought already?" }), manage]) : null,
     ]),
   ];
 }
@@ -174,6 +202,12 @@ function buildActive(announce) {
     el("div", { class: "mono-tag", text: "[ Alerts ]" }),
     buildAlerts(announce),
   ];
+}
+
+function managePurchase() {
+  const link = el("button", { class: "pro-link", type: "button", text: "Manage purchase" });
+  link.addEventListener("click", () => chrome.tabs.create({ url: status.portalUrl }));
+  return link;
 }
 
 function buildAlerts(announce) {
@@ -357,6 +391,7 @@ function buildAlerts(announce) {
     ]),
     msg,
     el("div", { class: "pro-license" }, [el("span", { text: `Pro · key ${status.licenseDisplay || ""}` }), remove]),
+    status.portalUrl ? el("div", { class: "pro-license" }, [el("span", { text: "Receipts, key and seats" }), managePurchase()]) : null,
   ]);
 }
 

@@ -31,7 +31,7 @@ The badge shows how close you are to trouble — typically billing-cycle spend v
 - Alerts: desktop notifications and Slack/Discord webhooks for spend-cap thresholds, low or empty balance, expiring free credits and spend spikes
 - Forecast: daily burn rate, projected cycle spend, and when credits run out
 - History: daily spend kept beyond the Console's 30 days, with a chart and CSV export
-- Unlocked with a Polar license key. Pro stays hidden until `pro/config.js` holds the seller's Polar organization ID and checkout link
+- Unlocked with a Polar license key ($19 one-time). Pro stays hidden until `pro/config.js` holds the seller's Polar organization ID and at least one benefit ID. `tools/check-release.mjs` refuses to package a sandbox or unconfigured build
 
 **Error handling**
 - If your X session has expired or you aren't signed in, the popup guides you to console.x.com and back with a one-click Refresh
@@ -58,7 +58,7 @@ The extension reads the same cookie-authenticated console APIs that power the De
 - `GET /api/credits/pricing` — per-event unit prices for cost estimates
 
 - `background.js` — service worker, single source of truth. Polls every 3 minutes plus on-demand.
-- `pro/` — the Pro tier. Pure, tested modules (`history`, `forecast`, `alerts`, `chart`, `license`) plus `runtime.js` (service-worker side) and `popup-pro.js` (popup section). Run the tests with `node --test tests/*.test.mjs`.
+- `pro/` — the Pro tier. Pure, tested modules (`history`, `forecast`, `alerts`, `chart`, `license`, `format`) plus `runtime.js` (service-worker side) and `popup-pro.js` (popup section). Run the tests with `node --test tests/*.test.mjs`.
 - `history.html` — full-page spend history and CSV download (Pro).
 - `popup.html` / `popup.js` — the UI. Light xAI-inspired chrome (off-white, not the black Claude/Cursor popups).
 
@@ -71,7 +71,7 @@ Auth uses your existing X session cookies on `console.x.com` (`auth_token` or `t
 - `alarms` — periodic background refresh every 3 minutes
 - `host_permissions: ["https://console.x.com/*"]` — required to call the console APIs on your behalf
 
-**No data leaves your browser.** No third-party servers. No analytics. No tracking.
+**Your usage data stays in your browser.** There is no server of ours, no analytics and no tracking. Two things can leave it, both Pro-only and both described in [PRIVACY.md](PRIVACY.md): a Pro license key is sent to Polar to check it, and alerts go to a Slack or Discord webhook if you add one. Reaching Polar needs no extra permission; notifications and webhook access are optional permissions requested when you turn those features on.
 
 ## Design
 
@@ -96,7 +96,7 @@ There's no build step. Edit the files in place and reload the extension at `chro
 To package for the Chrome Web Store:
 
 ```bash
-zip -r ../x-api-usage-tracker.zip . -x "*.DS_Store" -x "__MACOSX/*" -x ".git/*" -x ".tmp/*" -x "tests/*"
+node --test tests/*.test.mjs && node tools/check-release.mjs && zip -r ../x-api-usage-tracker.zip . -x "*.DS_Store" -x "__MACOSX/*" -x ".git/*" -x ".tmp/*" -x "tests/*" -x "tools/*"
 ```
 
 ## Smoke test

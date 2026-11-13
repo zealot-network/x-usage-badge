@@ -46,13 +46,35 @@ globalThis.chrome = {
   tabs: { create() {} },
 };
 
+// polar, when set, answers requests to the license API; everything else (the
+// webhooks) gets fetchStatus.
+let polar;
 globalThis.fetch = async (url, init) => {
   fetchCalls.push({ url: String(url), init });
+  if (polar && String(url).startsWith(TEST_CONFIG.apiBase)) {
+    const r = await polar(String(url), JSON.parse(init.body));
+    return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => r.json ?? {} };
+  }
   if (fetchStatus === "throw") throw new TypeError("down");
   return { ok: fetchStatus >= 200 && fetchStatus < 300, status: fetchStatus, json: async () => ({}) };
 };
 
 const { runProCycle, handleProMessage, maybeRecheckLicense } = await import("../pro/runtime.js");
+const { setProConfigForTests } = await import("../pro/config.js");
+
+// The suite never reads the identifiers in pro/config.js: it supplies its own,
+// so it passes whether that file is empty or holds the real ones.
+const BENEFIT = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+const TEST_CONFIG = {
+  sandbox: false,
+  apiBase: "https://api.polar.test",
+  organizationId: "11111111-2222-4333-8444-555555555555",
+  benefitIds: [BENEFIT],
+  checkoutUrl: "https://buy.polar.test/x-pro",
+  portalUrl: "https://polar.test/zealot/portal",
+};
+const NOT_FOUND = { status: 404, json: { error: "ResourceNotFound", detail: "Not found" } };
+const grantedAnswer = (extra = {}) => ({ status: 200, json: { benefit_id: BENEFIT, status: "granted", limit_activations: null, ...extra } });
 
 const activeLicense = () => ({ key: "KEY-1", status: "active", activationId: null, validatedAt: NOW - DAY, checkedAt: NOW - DAY });
 
@@ -81,6 +103,8 @@ beforeEach(() => {
   notifications = [];
   fetchCalls = [];
   fetchStatus = 200;
+  polar = null;
+  setProConfigForTests(TEST_CONFIG);
 });
 
 test("history is recorded for free users, and nothing else happens", async () => {
@@ -256,6 +280,7 @@ test("test alert is refused without Pro", async () => {
 });
 
 test("an unconfigured build never contacts Polar and stores nothing", async () => {
+  setProConfigForTests({ ...TEST_CONFIG, organizationId: "", benefitIds: [] });
   const r = await handleProMessage({ type: "PRO_ACTIVATE", key: "ANY-KEY" }, NOW);
   assert.equal(r.ok, false);
   assert.equal(r.reason, "not_configured");
@@ -278,4 +303,127 @@ test("removing the key clears the license and alert state", async () => {
 test("non-Pro messages are left for the rest of the worker", () => {
   assert.equal(handleProMessage({ type: "GET_USAGE_STATE" }, NOW), null);
   assert.equal(handleProMessage(null, NOW), null);
+});
+
+test("an organization with no benefit ids counts as not configured", async () => {
+  setProConfigForTests({ ...TEST_CONFIG, benefitIds: [] });
+  const s = await handleProMessage({ type: "PRO_GET" }, NOW);
+  assert.equal(s.configured, false);
+  const r = await handleProMessage({ type: "PRO_ACTIVATE", key: "ANY-KEY" }, NOW);
+  assert.equal(r.reason, "not_configured");
+  assert.equal(fetchCalls.length, 0);
+});
+
+test("PRO_GET carries the checkout and portal links from the config", async () => {
+  const s = await handleProMessage({ type: "PRO_GET" }, NOW);
+  assert.equal(s.configured, true);
+  assert.equal(s.checkoutUrl, TEST_CONFIG.checkoutUrl);
+  assert.equal(s.portalUrl, TEST_CONFIG.portalUrl);
+  assert.equal(s.price, "$19");
+});
+
+test("activating a good key unlocks Pro and stores only the key's own details", async () => {
+  polar = async () => grantedAnswer({ customer: { email: "buyer@example.com", name: "A Buyer", billing_address: { line1: "1 Road" } }, expires_at: null });
+  const r = await handleProMessage({ type: "PRO_ACTIVATE", key: " zealotx-good 1\n" }, NOW);
+  assert.equal(r.ok, true);
+  assert.equal(r.status.active, true);
+  assert.equal(store.proLicense.key, "ZEALOTX-GOOD1");
+  assert.deepEqual(Object.keys(store.proLicense).sort(), ["activationId", "checkedAt", "displayKey", "expiresAt", "key", "status", "validatedAt"]);
+  assert.equal(JSON.stringify(store).includes("buyer@example.com"), false);
+  assert.equal(JSON.stringify(store).includes("1 Road"), false);
+  assert.equal(JSON.stringify(fetchCalls[0].init.body).includes("benefit_id"), false);
+});
+
+test("a mistyped or wrong-product key stores nothing and leaves a working key alone", async () => {
+  polar = async () => NOT_FOUND;
+  let r = await handleProMessage({ type: "PRO_ACTIVATE", key: "TYPO" }, NOW);
+  assert.equal(r.ok, false);
+  assert.equal("proLicense" in store, false);
+
+  store.proLicense = activeLicense();
+  r = await handleProMessage({ type: "PRO_ACTIVATE", key: "TYPO" }, NOW);
+  assert.equal(store.proLicense.key, "KEY-1");
+  assert.equal(store.proLicense.status, "active");
+
+  polar = async () => ({ status: 200, json: { benefit_id: "cccccccc-3333-4333-8333-cccccccccccc", status: "granted", limit_activations: 5 } });
+  r = await handleProMessage({ type: "PRO_ACTIVATE", key: "OTHER-PRODUCT" }, NOW);
+  assert.equal(r.reason, "wrong_product");
+  assert.equal(store.proLicense.key, "KEY-1");
+  assert.equal(fetchCalls.some((c) => c.url.endsWith("/activate")), false);
+});
+
+test("two activations at once claim one seat", async () => {
+  let seats = 0;
+  polar = async (url, body) => {
+    await new Promise((r) => setTimeout(r, 15));
+    if (url.endsWith("/validate")) return grantedAnswer({ limit_activations: 1 });
+    if (url.endsWith("/activate")) {
+      if (seats >= 1) return { status: 403, json: { error: "NotPermitted", detail: "License key activation limit already reached" } };
+      seats++;
+      return { status: 200, json: { id: "act-1", license_key: { benefit_id: BENEFIT } } };
+    }
+    return { status: 204 };
+  };
+  const [a, b] = await Promise.all([
+    handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-SEAT" }, NOW),
+    handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-SEAT" }, NOW),
+  ]);
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+  assert.equal(seats, 1);
+  assert.equal(store.proLicense.activationId, "act-1");
+  assert.equal(fetchCalls.filter((c) => c.url.endsWith("/activate")).length, 1);
+});
+
+test("the daily re-check keeps the license through an outage and a non-Polar 404", async () => {
+  store.proLicense = { ...activeLicense(), checkedAt: NOW - 2 * DAY };
+  for (const answer of [{ status: 429, json: {} }, { status: 404, json: { detail: "Not Found" } }, { status: 500, json: {} }]) {
+    store.proLicense.checkedAt = NOW - 2 * DAY;
+    polar = async () => answer;
+    await maybeRecheckLicense(NOW);
+    assert.equal(store.proLicense.status, "active");
+    assert.equal(store.proLicense.validatedAt, NOW - DAY);
+  }
+  store.proLicense.checkedAt = NOW - 2 * DAY;
+  polar = async () => NOT_FOUND;
+  await maybeRecheckLicense(NOW);
+  assert.equal(store.proLicense.status, "invalid");
+});
+
+test("the daily re-check sends one request, and none when it is not due", async () => {
+  store.proLicense = { ...activeLicense(), checkedAt: NOW - 2 * DAY };
+  polar = async () => grantedAnswer();
+  await Promise.all([maybeRecheckLicense(NOW), maybeRecheckLicense(NOW)]);
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(store.proLicense.validatedAt, NOW);
+  await maybeRecheckLicense(NOW + 60_000);
+  assert.equal(fetchCalls.length, 1);
+});
+
+test("Check again is limited to one request a minute and can restore Pro", async () => {
+  const T = NOW + 40 * DAY; // its own time, clear of any earlier manual check
+  store.proLicense = { ...activeLicense(), validatedAt: T - 20 * DAY, checkedAt: T - 3 * DAY };
+  assert.equal((await handleProMessage({ type: "PRO_GET" }, T)).active, false);
+  polar = async () => ({ status: 503, json: {} });
+  let r = await handleProMessage({ type: "PRO_RECHECK" }, T);
+  assert.equal(r.ok, false);
+  assert.equal(fetchCalls.length, 1);
+  r = await handleProMessage({ type: "PRO_RECHECK" }, T + 5_000);
+  assert.match(r.message, /moment ago/);
+  assert.equal(fetchCalls.length, 1);
+  polar = async () => grantedAnswer();
+  r = await handleProMessage({ type: "PRO_RECHECK" }, T + 61_000);
+  assert.equal(r.ok, true);
+  assert.equal(r.status.active, true);
+  assert.equal(fetchCalls.length, 2);
+});
+
+test("removing a key with an activation frees its seat at Polar", async () => {
+  store.proLicense = { ...activeLicense(), activationId: "act-9" };
+  polar = async () => ({ status: 204 });
+  await handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW);
+  assert.equal(fetchCalls.length, 1);
+  assert.match(fetchCalls[0].url, /\/deactivate$/);
+  assert.equal(JSON.parse(fetchCalls[0].init.body).activation_id, "act-9");
+  assert.equal("proLicense" in store, false);
 });
