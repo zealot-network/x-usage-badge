@@ -1,6 +1,6 @@
 # Privacy Policy — X API Usage Tracker
 
-**Last updated:** November 13, 2026
+**Last updated:** November 14, 2026
 
 X API Usage Tracker (“the extension”, formerly X Usage Badge) is an unofficial, open-source Chrome extension. It is not affiliated with, endorsed by, or sponsored by X Corp, Twitter, or xAI.
 
@@ -8,7 +8,7 @@ X API Usage Tracker (“the extension”, formerly X Usage Badge) is an unoffici
 
 The extension shows your X Developer Console usage in the Chrome toolbar and popup: prepaid credit balance, billing-cycle spend vs spend cap, auto-recharge status, post-read meter, package tier, and billing-cycle reset timing.
 
-An optional paid upgrade, **Pro**, adds alerts, a spend forecast, and a longer spend history with CSV export. Everything described under “Pro” below applies only if you buy and activate Pro, except the local history noted there.
+An optional paid upgrade, **Pro**, adds alerts, a spend forecast, and a longer spend history with CSV export. Everything described under “Pro” below applies only if you buy and activate Pro. Without Pro, the extension does only what items 1 to 3 below describe.
 
 ## Data the extension accesses
 
@@ -17,9 +17,15 @@ To fulfill that single purpose, the extension:
 1. **Reads your X session cookies** on `console.x.com` (`auth_token` and `twid` to detect that you are signed in, and `ct0` as the CSRF token the console APIs require) so it can call the Developer Console APIs while you are signed in. The extension does not ask you to paste a token and does not modify or store the cookie values separately.
 2. **Requests usage and billing summary data from `console.x.com`** (the same unofficial console APIs used by the Credits and Usage pages).
 3. **Stores a local cache** of what it read (your developer account name and ID, package name, prepaid and free credit balances and the free-credit expiry date, billing-cycle spend and spend cap, auto-recharge threshold and status, post-read usage against its cap, 30-day usage counts and estimated cost by event type, request totals, billing-cycle start and end dates, and the time and result of the last refresh) in Chrome’s `chrome.storage` on your device so the badge and popup can update without re-fetching every click.
-4. **Keeps a local daily history** of spend, usage counts by event type, and end-of-day credit balance, for up to two years, in `chrome.storage` on your device. It is recorded for all users so the Pro chart has data if you upgrade later. It is never sent anywhere. Removing the extension deletes it.
-
 ## Pro: what changes
+
+The popup tells you, next to the key field and before you click Activate, what activating changes: your key goes to Polar to be checked, and the extension starts keeping a daily spend history on your device. Activating is your agreement to that.
+
+### Spend history
+
+From the moment you activate Pro, the extension keeps a **daily history** of your X API spend, usage counts by event type, and end-of-day credit balance, for up to two years, in `chrome.storage` on your device. On the first day it also fills in up to 30 earlier days from the Console. It is never sent anywhere.
+
+Nothing is recorded without Pro. If Pro stops (the key is removed, refunded, or cannot be checked for two weeks), recording stops and what was recorded stays on your device. You can delete it at any time with “Delete history” on the history page or in the popup; removing the extension also deletes it.
 
 ### Buying Pro
 
@@ -27,15 +33,24 @@ Pro is a one-time purchase sold by **Polar** (polar.sh), which acts as merchant 
 
 ### Checking your license
 
-When you enter a license key, about once a day afterwards, and when you press “Check again”, the extension sends these to Polar’s license API (`api.polar.sh`):
+The extension sends the details below to Polar’s license API (`api.polar.sh`):
+
+- when you enter a key, and when you press “Check again” (at most once a minute);
+- about once a day while Pro is active;
+- about every 30 minutes while Pro is paused because the key could not be checked for two weeks (for example while you were offline), so Pro returns soon after you are back online;
+- about once a day for 30 days after Polar rejects a key (for example after a refund), in case it is re-enabled, and then never again unless you enter it;
+- never sooner than Polar asks, when it asks the extension to wait;
+- once when you remove the key, to free its seat.
+
+What is sent:
 
 - your license key
 - the seller’s public Polar organization identifier
 - if your key has an activation limit, the fixed label “X API Usage Tracker (Chrome)” and afterwards the activation identifier Polar issued for this browser (also sent when you remove the key, to free the seat)
 
-No usage data, cookies or X account information is sent to Polar. Polar’s reply includes your customer record from checkout (name, email address, billing address and tax ID if you gave one); the extension reads only what it needs to check the key and discards the rest without storing or logging it. It stores only: the key, a masked form of it for display (the last four characters), its activation identifier, whether it is valid, the key’s expiry date if it has one, and when it was last checked. These are kept in `chrome.storage` on your device.
+No usage data, cookies or X account information is sent to Polar. Polar’s reply includes your customer record from checkout (name, email address, billing address and tax ID if you gave one); the extension reads only what it needs to check the key and discards the rest without storing or logging it. It stores only: the key, a masked form of it for display (the last four characters), its activation identifier, whether it is valid, the key’s expiry date if it has one, when it was last checked, when it was first rejected (if it was), and how long Polar asked the extension to wait (if it did). These are kept in `chrome.storage` on your device.
 
-A key bought for a different product from the same seller is refused. Removing the key in the popup deletes it from your device.
+A key bought for a different product from the same seller is refused. Removing the key in the popup (available whenever a key is saved, valid or not) deletes it from your device.
 
 ### Alerts
 
@@ -65,7 +80,7 @@ The extension’s use of the data it reads from the X Developer Console complies
 
 | Permission | Why |
 |---|---|
-| `storage` | Cache usage state, daily history, alert settings and the Pro license locally |
+| `storage` | Cache usage state locally; for Pro users also the daily history, alert settings and the license |
 | `cookies` | Detect a signed-in X session (`auth_token`, `twid`) and read `ct0` for CSRF on console API calls |
 | `alarms` | Refresh usage on a timer (~every 3 minutes) |
 | Host: `https://console.x.com/*` | Call Developer Console usage/billing APIs |

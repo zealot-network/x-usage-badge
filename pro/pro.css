@@ -139,6 +139,14 @@
   background: var(--accent);
 }
 
+.pro-consent {
+  margin-top: 8px;
+  font-size: 10px;
+  line-height: 1.5;
+  letter-spacing: -0.005em;
+  color: var(--text-85);
+}
+
 .pro-tax {
   margin-top: 6px;
   text-align: center;

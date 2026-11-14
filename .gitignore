@@ -2,3 +2,6 @@
 *.zip
 node_modules/
 .tmp/
+
+# Local only, never committed or zipped
+tools/polar-sandbox.local.json

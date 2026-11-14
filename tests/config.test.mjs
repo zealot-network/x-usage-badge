@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { idsOf } from "../tools/release-guard.mjs";
 import {
   POLAR_API_BASE_PRODUCTION,
   POLAR_PRODUCTION,
@@ -7,6 +9,7 @@ import {
   POLAR_USE_SANDBOX,
   buildProConfig,
   isProConfigured,
+  normalizeId,
   proConfig,
   setProConfigForTests,
 } from "../pro/config.js";
@@ -23,10 +26,17 @@ test("the committed config points at production, not the sandbox", () => {
   assert.equal(c.apiBase, "https://api.polar.sh");
 });
 
-test("production and sandbox identifiers are never the same values", () => {
-  const prod = [POLAR_PRODUCTION.organizationId, ...Object.values(POLAR_PRODUCTION.benefitIds)].filter(Boolean);
-  const sand = [POLAR_SANDBOX.organizationId, ...Object.values(POLAR_SANDBOX.benefitIds)].filter(Boolean);
-  for (const id of prod) assert.equal(sand.includes(id), false, `${id} appears in both blocks`);
+test("the committed sandbox block is empty, so no sandbox identifier ships", () => {
+  assert.deepEqual(idsOf(POLAR_SANDBOX), []);
+  assert.equal(POLAR_SANDBOX.checkoutUrl, "");
+  assert.equal(POLAR_SANDBOX.portalUrl, "");
+});
+
+test("no production identifier is a sandbox identifier, compared the same way the extension compares", () => {
+  const localFile = new URL("../tools/polar-sandbox.local.json", import.meta.url);
+  const sandbox = existsSync(localFile) ? JSON.parse(readFileSync(localFile, "utf8")) : POLAR_SANDBOX;
+  const sand = new Set(idsOf(sandbox));
+  for (const id of idsOf(POLAR_PRODUCTION)) assert.equal(sand.has(id), false, `${id} appears in both`);
   for (const url of [POLAR_PRODUCTION.checkoutUrl, POLAR_PRODUCTION.portalUrl].filter(Boolean)) {
     assert.equal(/sandbox/i.test(url), false, `production URL points at the sandbox: ${url}`);
     assert.match(url, /^https:\/\//);
@@ -35,11 +45,18 @@ test("production and sandbox identifiers are never the same values", () => {
 
 test("the API host follows the environment and cannot be mixed", () => {
   const values = { organizationId: ORG, benefitIds: { xPro: BENEFIT, bundle: "" }, checkoutUrl: "", portalUrl: "" };
-  const prod = buildProConfig({ sandbox: false, production: values, sandboxValues: POLAR_SANDBOX });
-  const sand = buildProConfig({ sandbox: true, production: POLAR_PRODUCTION, sandboxValues: values });
+  const other = { organizationId: "22222222-3333-4444-8555-666666666666", benefitIds: { xPro: "dddddddd-4444-4444-8444-dddddddddddd", bundle: "" }, checkoutUrl: "", portalUrl: "" };
+  const prod = buildProConfig({ sandbox: false, production: values, sandboxValues: other });
+  const sand = buildProConfig({ sandbox: true, production: values, sandboxValues: other });
   assert.equal(prod.apiBase, "https://api.polar.sh");
   assert.equal(sand.apiBase, "https://sandbox-api.polar.sh");
+  // Each environment takes its identifiers from its own block only.
+  assert.equal(prod.organizationId, ORG);
   assert.deepEqual([...prod.benefitIds], [BENEFIT]);
+  assert.equal(prod.xProBenefitId, BENEFIT);
+  assert.equal(sand.organizationId, other.organizationId);
+  assert.deepEqual([...sand.benefitIds], [other.benefitIds.xPro]);
+  assert.equal(sand.xProBenefitId, other.benefitIds.xPro);
 });
 
 test("configured means an organization and at least one benefit", () => {
@@ -66,4 +83,22 @@ test("the test override replaces and restores the configuration in effect", () =
   assert.equal(proConfig().organizationId, ORG);
   setProConfigForTests();
   assert.deepEqual(proConfig(), before);
+});
+
+test("normalizeId trims and lower-cases, and is what buildProConfig uses", () => {
+  assert.equal(normalizeId("  AAAAAAAA-1111-4111-8111-AAAAAAAAAAAA \n"), BENEFIT);
+  assert.equal(normalizeId(null), "");
+  const c = buildProConfig({ sandbox: false, production: { organizationId: ORG.toUpperCase(), benefitIds: { xPro: ` ${BENEFIT.toUpperCase()}` } } });
+  assert.equal(c.organizationId, ORG);
+  assert.equal(c.xProBenefitId, BENEFIT);
+});
+
+test("the test override refuses to run inside the extension", () => {
+  const saved = globalThis.chrome;
+  globalThis.chrome = { runtime: { id: "abcdefghijklmnopabcdefghijklmnop" } };
+  try {
+    assert.throws(() => setProConfigForTests({ organizationId: ORG }), /tests only/);
+  } finally {
+    globalThis.chrome = saved;
+  }
 });

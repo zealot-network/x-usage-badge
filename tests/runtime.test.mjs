@@ -1,5 +1,5 @@
 // Exercises the service-worker side of Pro against a fake chrome.* and fetch.
-import { test, beforeEach } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 
 const DAY = 86400000;
@@ -53,7 +53,13 @@ globalThis.fetch = async (url, init) => {
   fetchCalls.push({ url: String(url), init });
   if (polar && String(url).startsWith(TEST_CONFIG.apiBase)) {
     const r = await polar(String(url), JSON.parse(init.body));
-    return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => r.json ?? {} };
+    const headers = Object.fromEntries(Object.entries(r.headers || {}).map(([k, v]) => [k.toLowerCase(), v]));
+    return {
+      ok: r.status >= 200 && r.status < 300,
+      status: r.status,
+      headers: { get: (name) => headers[String(name).toLowerCase()] ?? null },
+      json: async () => r.json ?? {},
+    };
   }
   if (fetchStatus === "throw") throw new TypeError("down");
   return { ok: fetchStatus >= 200 && fetchStatus < 300, status: fetchStatus, json: async () => ({}) };
@@ -107,14 +113,35 @@ beforeEach(() => {
   setProConfigForTests(TEST_CONFIG);
 });
 
-test("history is recorded for free users, and nothing else happens", async () => {
+test("a free user's refresh records nothing, stores nothing and sends nothing", async () => {
+  await cycle();
+  assert.deepEqual(store, {});
+  assert.equal(notifications.length, 0);
+  assert.equal(fetchCalls.length, 0);
+});
+
+test("history is recorded only while Pro is active, and kept after it lapses", async () => {
+  store.proLicense = activeLicense();
   await cycle();
   assert.equal(store.proHistory.days["2026-11-12"].spendUsd, 4);
   assert.equal(store.proHistory.days["2026-11-13"].balanceUsd, 3);
   assert.equal(store.proHistoryAccount, "acct-A");
-  assert.equal("proAlertsFired" in store, false);
-  assert.equal(notifications.length, 0);
-  assert.equal(fetchCalls.length, 0);
+
+  // Pro lapses (no successful check for 15 days): recording stops, data stays.
+  store.proLicense = { ...activeLicense(), validatedAt: NOW - 15 * DAY };
+  const before = JSON.stringify(store.proHistory);
+  await runProCycle({ state: state(), spend: { totalSpend: "1", dailySpend: [{ date: "2026-11-13", value: "9000" }] }, eventUsage, now: NOW });
+  assert.equal(JSON.stringify(store.proHistory), before);
+
+  // Removing the key keeps it too; the user deletes it explicitly.
+  await handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW);
+  assert.ok(store.proHistory);
+  const s1 = await handleProMessage({ type: "PRO_GET" }, NOW);
+  assert.equal(s1.historyDays, Object.keys(store.proHistory.days).length);
+  const s2 = await handleProMessage({ type: "PRO_DELETE_HISTORY" }, NOW);
+  assert.equal("proHistory" in store, false);
+  assert.equal("proHistoryAccount" in store, false);
+  assert.equal(s2.historyDays, 0);
 });
 
 test("with no delivery channel, alerts are not consumed", async () => {
@@ -231,6 +258,7 @@ test("switching developer account starts history and alert state afresh", async 
 });
 
 test("a refresh that cannot name the account keeps existing history", async () => {
+  store.proLicense = activeLicense();
   await cycle();
   store.proHistory.days["2026-09-01"] = { spendUsd: 99, byEvent: {}, balanceUsd: null };
   await cycle(state({ account: { id: null, name: null } }));
@@ -328,7 +356,17 @@ test("activating a good key unlocks Pro and stores only the key's own details", 
   assert.equal(r.ok, true);
   assert.equal(r.status.active, true);
   assert.equal(store.proLicense.key, "ZEALOTX-GOOD1");
-  assert.deepEqual(Object.keys(store.proLicense).sort(), ["activationId", "checkedAt", "displayKey", "expiresAt", "key", "status", "validatedAt"]);
+  assert.deepEqual(Object.keys(store.proLicense).sort(), [
+    "activationId",
+    "checkedAt",
+    "displayKey",
+    "expiresAt",
+    "invalidSince",
+    "key",
+    "retryAfterUntil",
+    "status",
+    "validatedAt",
+  ]);
   assert.equal(JSON.stringify(store).includes("buyer@example.com"), false);
   assert.equal(JSON.stringify(store).includes("1 Road"), false);
   assert.equal(JSON.stringify(fetchCalls[0].init.body).includes("benefit_id"), false);
@@ -426,4 +464,128 @@ test("removing a key with an activation frees its seat at Polar", async () => {
   assert.match(fetchCalls[0].url, /\/deactivate$/);
   assert.equal(JSON.parse(fetchCalls[0].init.body).activation_id, "act-9");
   assert.equal("proLicense" in store, false);
+});
+
+// Restore the real configuration for anything that runs after this file.
+after(() => setProConfigForTests());
+
+test("Check again and the daily re-check at the same time send one request", async () => {
+  store.proLicense = { ...activeLicense(), checkedAt: NOW - 2 * DAY };
+  polar = async () => grantedAnswer();
+  const [, manual] = await Promise.all([maybeRecheckLicense(NOW), handleProMessage({ type: "PRO_RECHECK" }, NOW)]);
+  assert.equal(fetchCalls.length, 1);
+  assert.match(manual.message, /moment ago/);
+  assert.equal(store.proLicense.validatedAt, NOW);
+});
+
+test("Remove key and the daily re-check at the same time leave no license behind", async () => {
+  for (const order of ["recheck-first", "remove-first"]) {
+    store = {};
+    fetchCalls = [];
+    store.proLicense = { ...activeLicense(), checkedAt: NOW - 2 * DAY };
+    polar = async () => grantedAnswer();
+    const ops = [() => maybeRecheckLicense(NOW), () => handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW)];
+    if (order === "remove-first") ops.reverse();
+    await Promise.all(ops.map((op) => op()));
+    assert.equal("proLicense" in store, false, order);
+    assert.ok(fetchCalls.length <= 1, `${order}: ${fetchCalls.length} requests`);
+  }
+});
+
+test("Check again right after an activation sends nothing", async () => {
+  polar = async () => grantedAnswer();
+  await handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-NEW" }, NOW);
+  assert.equal(fetchCalls.length, 1);
+  const r = await handleProMessage({ type: "PRO_RECHECK" }, NOW + 10_000);
+  assert.match(r.message, /moment ago/);
+  assert.equal(fetchCalls.length, 1);
+});
+
+test("the Check again limit is stored, so it survives the worker restarting", async () => {
+  // Only stored state: as a fresh worker would see it after a failed attempt.
+  store.proLicense = { ...activeLicense(), validatedAt: NOW - 20 * DAY, checkedAt: NOW - 5_000 };
+  const r = await handleProMessage({ type: "PRO_RECHECK" }, NOW);
+  assert.match(r.message, /moment ago/);
+  assert.equal(fetchCalls.length, 0);
+});
+
+test("Retry-After from Polar is stored and stops both background and manual checks", async () => {
+  store.proLicense = { ...activeLicense(), checkedAt: NOW - 2 * DAY };
+  polar = async () => ({ status: 429, json: {}, headers: { "retry-after": "900" } });
+  await maybeRecheckLicense(NOW);
+  assert.equal(store.proLicense.retryAfterUntil, NOW + 900_000);
+  assert.equal(store.proLicense.status, "active");
+  assert.equal(fetchCalls.length, 1);
+  await maybeRecheckLicense(NOW + 600_000); // still inside the wait
+  assert.equal(fetchCalls.length, 1);
+  const calls = fetchCalls.length;
+  store.proLicense.retryAfterUntil = NOW + 3 * DAY;
+  store.proLicense.checkedAt = NOW;
+  await maybeRecheckLicense(NOW + 2 * DAY);
+  const manual = await handleProMessage({ type: "PRO_RECHECK" }, NOW + 2 * DAY);
+  assert.equal(fetchCalls.length, calls);
+  assert.match(manual.message, /wait/);
+});
+
+test("the background re-check never claims a seat", async () => {
+  store.proLicense = { ...activeLicense(), checkedAt: NOW - 2 * DAY }; // no activation id
+  polar = async () => grantedAnswer({ limit_activations: 5 });
+  await maybeRecheckLicense(NOW);
+  assert.equal(fetchCalls.some((c) => c.url.endsWith("/activate")), false);
+  assert.equal(store.proLicense.status, "invalid");
+});
+
+test("re-entering the stored key that is now for another product records it as invalid", async () => {
+  store.proLicense = activeLicense();
+  polar = async () => ({ status: 200, json: { benefit_id: "cccccccc-3333-4333-8333-cccccccccccc", status: "granted" } });
+  const r = await handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-1" }, NOW);
+  assert.equal(r.reason, "wrong_product");
+  assert.equal(store.proLicense.status, "invalid");
+  assert.equal(store.proLicense.invalidSince, NOW);
+  assert.equal(r.status.licenseState, "invalid");
+});
+
+test("switching to a new key stores it before releasing the old seat", async () => {
+  store.proLicense = { ...activeLicense(), activationId: "act-old" };
+  let storedAtRelease = null;
+  polar = async (url) => {
+    if (url.endsWith("/deactivate")) {
+      storedAtRelease = store.proLicense?.key;
+      return { status: 204 };
+    }
+    return grantedAnswer();
+  };
+  const r = await handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-2" }, NOW);
+  assert.equal(r.ok, true);
+  assert.equal(storedAtRelease, "KEY-2");
+});
+
+test("an expired key is not reported as unlocked", async () => {
+  polar = async () => grantedAnswer({ expires_at: "2026-11-01T00:00:00Z" });
+  const r = await handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-OLD" }, NOW);
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "expired");
+  assert.equal(r.status.active, false);
+});
+
+test("PRO_GET names the state: paused, expired and invalid are told apart", async () => {
+  store.proLicense = { ...activeLicense(), validatedAt: NOW - 15 * DAY };
+  assert.equal((await handleProMessage({ type: "PRO_GET" }, NOW)).licenseState, "paused");
+  store.proLicense = { ...activeLicense(), expiresAt: NOW - DAY };
+  const exp = await handleProMessage({ type: "PRO_GET" }, NOW);
+  assert.equal(exp.licenseState, "expired");
+  assert.equal(exp.licenseExpiresAt, NOW - DAY);
+  store.proLicense = { ...activeLicense(), status: "invalid", invalidSince: NOW };
+  assert.equal((await handleProMessage({ type: "PRO_GET" }, NOW)).licenseState, "invalid");
+  store.proLicense = activeLicense();
+  assert.equal((await handleProMessage({ type: "PRO_GET" }, NOW)).licenseState, "active");
+  delete store.proLicense;
+  assert.equal((await handleProMessage({ type: "PRO_GET" }, NOW)).licenseState, "none");
+});
+
+test("while paused, the alarm retries about every 30 minutes, not every 3", async () => {
+  store.proLicense = { ...activeLicense(), validatedAt: NOW - 15 * DAY, checkedAt: NOW - DAY };
+  polar = async () => ({ status: 503, json: {} });
+  for (let t = NOW; t < NOW + 60 * 60000; t += 3 * 60000) await maybeRecheckLicense(t);
+  assert.equal(fetchCalls.length, 2); // at NOW and NOW + 30 min
 });

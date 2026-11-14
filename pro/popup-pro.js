@@ -55,11 +55,71 @@ function setStatus(node, text, kind) {
   node.classList.toggle("is-ok", kind === "ok");
 }
 
+// ─── Shared controls ────────────────────────────────────────────────────────
+
+// Shows a result after a rebuild. announce is a string (success) or
+// { text, kind } where kind is "ok" or "error".
+function announceIn(msg, announce) {
+  if (!announce) return;
+  if (typeof announce === "string") setStatus(msg, announce, "ok");
+  else setStatus(msg, announce.text, announce.kind);
+}
+
+// Two clicks: removing the key locks Pro on this browser.
+function removeKeyLink() {
+  const remove = el("button", { class: "pro-link", type: "button", text: "Remove key" });
+  let armed = false;
+  remove.addEventListener("click", async () => {
+    if (!armed) {
+      armed = true;
+      remove.textContent = "Click again to remove";
+      return;
+    }
+    remove.disabled = true;
+    const resp = await send({ type: "PRO_REMOVE_LICENSE" });
+    if (resp) {
+      status = resp;
+      build({ announce: "Key removed from this browser." });
+    } else {
+      remove.disabled = false;
+    }
+  });
+  return remove;
+}
+
+// Two clicks: deletes the spend history kept on this device.
+function deleteHistoryLink(label = "Delete history") {
+  const del = el("button", { class: "pro-link", type: "button", text: label });
+  let armed = false;
+  del.addEventListener("click", async () => {
+    if (!armed) {
+      armed = true;
+      del.textContent = "Click again to delete";
+      return;
+    }
+    del.disabled = true;
+    const resp = await send({ type: "PRO_DELETE_HISTORY" });
+    if (resp) {
+      status = resp;
+      build({ announce: "Spend history deleted from this browser." });
+    } else {
+      del.disabled = false;
+    }
+  });
+  return del;
+}
+
+function managePurchase() {
+  const link = el("button", { class: "pro-link", type: "button", text: "Manage purchase" });
+  link.addEventListener("click", () => chrome.tabs.create({ url: status.portalUrl }));
+  return link;
+}
+
 // ─── Free: upgrade card ─────────────────────────────────────────────────────
 
 function buildUpgrade(announce) {
   const msg = el("div", { class: "pro-status", role: "status" });
-  if (announce) setStatus(msg, announce, "ok");
+  announceIn(msg, announce);
   const input = el("input", {
     class: "pro-input",
     type: "text",
@@ -67,6 +127,7 @@ function buildUpgrade(announce) {
     autocomplete: "off",
     spellcheck: false,
     "aria-label": "License key",
+    "aria-describedby": "pro-consent",
   });
   const activateBtn = el("button", { class: "pro-btn", type: "button", text: "Activate" });
 
@@ -96,6 +157,15 @@ function buildUpgrade(announce) {
       build({ announce: resp.message });
       return;
     }
+    // A verdict on the stored key changes what the card says, so rebuild; an
+    // unknown or mistyped key leaves the card as it was, with the key still
+    // in the field to correct.
+    const changed = resp.status && resp.status.licenseState !== status.licenseState;
+    if (changed) {
+      status = resp.status;
+      build({ announce: { text: resp.message, kind: "error" } });
+      return;
+    }
     setStatus(msg, resp.message, "error");
   };
   activateBtn.addEventListener("click", activate);
@@ -110,12 +180,10 @@ function buildUpgrade(announce) {
   });
   buy.addEventListener("click", () => chrome.tabs.create({ url: status.checkoutUrl }));
 
-  // The buyer's purchases page on Polar: keys are shown there and seats freed.
-  const manage = status.portalUrl ? el("button", { class: "pro-link", type: "button", text: "Manage purchase" }) : null;
-  manage?.addEventListener("click", () => chrome.tabs.create({ url: status.portalUrl }));
-
-  // A key is stored but Pro is locked: say why instead of showing a bare sales card.
-  const unverified = status.licenseStatus === "active";
+  // A key is stored but Pro is locked: say which case it is, instead of
+  // showing a bare sales card.
+  const state = status.licenseState || "none";
+  const paused = state === "paused";
   const recheck = el("button", { class: "pro-btn", type: "button", text: "Check again" });
   recheck.addEventListener("click", async () => {
     recheck.disabled = true;
@@ -127,27 +195,33 @@ function buildUpgrade(announce) {
       return;
     }
     status = resp.status;
-    if (status.active) {
-      build({ announce: "Pro is unlocked again." });
-      return;
-    }
-    setStatus(msg, resp.message, "error");
+    // Rebuild whatever the outcome: a verdict changes the card's wording.
+    build({ announce: status.active ? "Pro is unlocked again." : { text: resp.message, kind: "error" } });
   });
-  const lapsed =
-    status.licenseStatus === "invalid"
-      ? el("div", {
-          class: "pro-status is-error",
-          text: `Key ${status.licenseDisplay} is not valid right now. Enter it again, or a new key, to restore Pro.`,
-        })
-      : unverified
-        ? el("div", {}, [
-            el("div", {
-              class: "pro-status is-error",
-              text: `Key ${status.licenseDisplay} is saved but could not be re-checked for two weeks, so Pro is paused. Go online and check again.`,
-            }),
-            el("div", { class: "pro-actions" }, [recheck]),
-          ])
-        : null;
+  const key = status.licenseDisplay || "";
+  const expiredOn = status.licenseExpiresAt ? formatShortDate(status.licenseExpiresAt) : "";
+  const stateLine = {
+    invalid: `Key ${key} is not accepted by Polar (for example after a refund, or a key for another product). Enter it again if that was a mistake, or enter a new key.`,
+    expired: `Key ${key} expired${expiredOn ? ` on ${expiredOn}` : ""}. Enter a new key to restore Pro.`,
+    paused: `Key ${key} is saved but could not be checked for two weeks, so Pro is paused. It retries every 30 minutes while you are online, or check now.`,
+  }[state];
+  const keyBlock = stateLine
+    ? el("div", {}, [
+        el("div", { class: "pro-status is-error", text: stateLine }),
+        paused ? el("div", { class: "pro-actions" }, [recheck]) : null,
+        el("div", { class: "pro-license" }, [el("span", { text: `Saved key ${key}` }), removeKeyLink()]),
+      ])
+    : null;
+
+  // History recorded while Pro was on stays on this device; say so, and let
+  // the user delete it.
+  const kept =
+    status.historyDays > 0
+      ? el("div", { class: "pro-license" }, [
+          el("span", { text: `Spend history from Pro kept here: ${status.historyDays} day${status.historyDays === 1 ? "" : "s"}` }),
+          deleteHistoryLink("Delete"),
+        ])
+      : null;
 
   return [
     el("div", { class: "horizon" }),
@@ -160,24 +234,32 @@ function buildUpgrade(announce) {
       el("ul", { class: "pro-features" }, [
         el("li", { text: "Alerts before you hit your cap or run out of credits" }),
         el("li", { text: "Forecast: when credits run out at your current pace" }),
-        el("li", { text: "Spend history beyond 30 days, with CSV export" }),
+        el("li", { text: "Spend history kept beyond 30 days, with CSV export" }),
         el("li", { text: "Alerts to Slack or Discord through your own webhook" }),
       ]),
-      status.checkoutUrl && !unverified ? buy : null,
-      status.checkoutUrl && !unverified
+      status.checkoutUrl && !paused ? buy : null,
+      status.checkoutUrl && !paused
         ? el("div", { class: "pro-muted pro-tax", text: "Tax may be added at checkout. 14-day refund, no questions asked." })
         : null,
-      lapsed,
+      keyBlock,
       el("label", { class: "pro-field" }, [
         el("span", { text: "Already bought? Enter your key" }),
         el("div", { class: "pro-inline" }, [input, activateBtn]),
       ]),
+      // Shown before the click, because activating changes what the extension
+      // does with data: this is the disclosure the user agrees to by clicking.
+      el("div", {
+        class: "pro-consent",
+        id: "pro-consent",
+        text: "Activating means: your key is sent to Polar to check it, then about once a day; the extension starts keeping a daily history of your X API spend, only on this device; alerts go only where you turn them on.",
+      }),
       msg,
       el("div", {
         class: "pro-muted",
-        text: "Sold by Polar, not Google. Your key is shown after checkout and on your Polar purchases page; it is sent to Polar to check it.",
+        text: "Sold by Polar, not Google. Your key is shown after checkout and on your Polar purchases page.",
       }),
-      manage ? el("div", { class: "pro-license" }, [el("span", { text: "Bought already?" }), manage]) : null,
+      status.portalUrl ? el("div", { class: "pro-license" }, [el("span", { text: "Bought already?" }), managePurchase()]) : null,
+      kept,
     ]),
   ];
 }
@@ -202,12 +284,6 @@ function buildActive(announce) {
     el("div", { class: "mono-tag", text: "[ Alerts ]" }),
     buildAlerts(announce),
   ];
-}
-
-function managePurchase() {
-  const link = el("button", { class: "pro-link", type: "button", text: "Manage purchase" });
-  link.addEventListener("click", () => chrome.tabs.create({ url: status.portalUrl }));
-  return link;
 }
 
 function buildAlerts(announce) {
@@ -352,25 +428,11 @@ function buildAlerts(announce) {
     }
   });
 
-  const remove = el("button", { class: "pro-link", type: "button", text: "Remove key" });
-  let armed = false;
-  remove.addEventListener("click", async () => {
-    // Two clicks: removing the key locks Pro on this browser.
-    if (!armed) {
-      armed = true;
-      remove.textContent = "Click again to remove";
-      return;
-    }
-    const resp = await send({ type: "PRO_REMOVE_LICENSE" });
-    if (resp) {
-      status = resp;
-      build({ announce: "Key removed from this browser." });
-    }
-  });
+  const remove = removeKeyLink();
 
   paintHeader();
 
-  if (announce) setStatus(msg, announce, "ok");
+  announceIn(msg, announce);
 
   return card([
     el("div", { class: "extra-header" }, [el("span", { class: "extra-label", text: "Alerts" }), pill]),
@@ -434,7 +496,7 @@ async function refreshData() {
 }
 
 /**
- * @param {{ announce?: string }} [opts] announce: a result message to show
+ * @param {{ announce?: string | { text: string, kind: string } }} [opts] announce: a result message to show
  *   after a rebuild triggered by the user (activation, key removal). Focus is
  *   moved into the rebuilt section, because the control they used is gone.
  */

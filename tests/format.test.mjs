@@ -246,3 +246,30 @@ test("daysBetween: malformed input never throws", () => {
   }
   assert.equal(daysBetween("2026-11-13"), null);
 });
+
+test("determinism: no clock is read", () => {
+  const RealDate = globalThis.Date;
+  const realNow = RealDate.now;
+  let clockReads = 0;
+  RealDate.now = () => {
+    clockReads++;
+    return realNow();
+  };
+  globalThis.Date = new Proxy(RealDate, {
+    construct(target, args) {
+      if (args.length === 0) clockReads++;
+      return Reflect.construct(target, args);
+    },
+  });
+  try {
+    formatUsd(12.34, { signed: true });
+    formatUsd(-0.004);
+    formatShortDate("2026-11-17");
+    formatShortDate(1791936000000);
+    daysBetween("2026-10-14", "2026-11-13");
+  } finally {
+    globalThis.Date = RealDate;
+    RealDate.now = realNow;
+  }
+  assert.equal(clockReads, 0);
+});

@@ -207,11 +207,15 @@
   <main>
     <div class="eyebrow">X API Usage Tracker · Pro</div>
     <h1>Spend history</h1>
-    <p class="lede" id="lede">Daily X API spend and usage recorded by the extension. This data is stored only in this browser.</p>
+    <p class="lede" id="lede">Daily X API spend and usage, recorded by the extension since Pro was activated (with up to 30 earlier days filled in from the Console). Stored only in this browser.</p>
 
     <div id="locked" class="panel" hidden>
       <div class="panel-title">Pro feature</div>
       <p class="empty">Spend history and CSV export are part of Pro. Open the extension popup to unlock it.</p>
+      <div class="panel-head" id="locked-kept" hidden>
+        <p class="empty" id="locked-kept-text"></p>
+        <button class="pro-btn" type="button" id="locked-delete">Delete history</button>
+      </div>
     </div>
 
     <div id="content" hidden>
@@ -232,7 +236,10 @@
       <section class="panel">
         <div class="panel-head">
           <div class="panel-title">By day</div>
-          <button class="pro-btn" type="button" id="download">Download CSV</button>
+          <div class="range">
+            <button class="pro-btn" type="button" id="delete">Delete history</button>
+            <button class="pro-btn" type="button" id="download">Download CSV</button>
+          </div>
         </div>
         <div class="table-wrap">
           <table>

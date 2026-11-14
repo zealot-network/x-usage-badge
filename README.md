@@ -30,8 +30,13 @@ The badge shows how close you are to trouble — typically billing-cycle spend v
 **Pro (optional one-time purchase)**
 - Alerts: desktop notifications and Slack/Discord webhooks for spend-cap thresholds, low or empty balance, expiring free credits and spend spikes
 - Forecast: daily burn rate, projected cycle spend, and when credits run out
-- History: daily spend kept beyond the Console's 30 days, with a chart and CSV export
-- Unlocked with a Polar license key ($19 one-time). Pro stays hidden until `pro/config.js` holds the seller's Polar organization ID and at least one benefit ID. `tools/check-release.mjs` refuses to package a sandbox or unconfigured build
+- History: from activation on, daily spend kept beyond the Console's 30 days, with a chart and CSV export. Nothing is recorded without Pro; recorded history stays on the device if Pro stops and can be deleted from the popup or history page
+- Unlocked with a Polar license key ($19 one-time; product "Pro license for X API Usage Tracker (unofficial)"). Pro stays hidden until `pro/config.js` holds the seller's Polar organization ID and at least one benefit ID
+
+**Releasing a Pro build**
+1. `npm test` (all tests) and `node tools/check-release.mjs`. The check refuses a sandbox build, sandbox identifiers anywhere in the shipped code or the production block (it compares against `tools/polar-sandbox.local.json`, kept locally and git-ignored), a missing X Pro benefit, Polar links on the wrong hosts, and any manifest change in permissions.
+2. `POLAR_VERIFY_KEY=… node tools/verify-production.mjs` confirms online that Polar's production API accepts a real X Pro key with this configuration. It only validates (no seat is used) and never prints the key.
+3. Zip with the command under Development.
 
 **Error handling**
 - If your X session has expired or you aren't signed in, the popup guides you to console.x.com and back with a one-click Refresh
@@ -96,7 +101,7 @@ There's no build step. Edit the files in place and reload the extension at `chro
 To package for the Chrome Web Store:
 
 ```bash
-node --test tests/*.test.mjs && node tools/check-release.mjs && zip -r ../x-api-usage-tracker.zip . -x "*.DS_Store" -x "__MACOSX/*" -x ".git/*" -x ".tmp/*" -x "tests/*" -x "tools/*"
+node --test tests/*.test.mjs && node tools/check-release.mjs && zip -r ../x-api-usage-tracker.zip . -x "*.DS_Store" -x "__MACOSX/*" -x ".git/*" -x ".tmp/*" -x "tests/*" -x "tools/*" -x "package.json"
 ```
 
 ## Smoke test

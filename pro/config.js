@@ -6,6 +6,11 @@
 
 // Never ship with this set to true. tests/config.test.mjs and
 // tools/check-release.mjs both fail while it is.
+//
+// For a local sandbox run: set this to true and paste the sandbox values into
+// POLAR_SANDBOX below, then undo both before committing. Keep a copy of the
+// sandbox values in tools/polar-sandbox.local.json (git-ignored, never zipped)
+// so the release check can confirm none of them leaked into POLAR_PRODUCTION.
 export const POLAR_USE_SANDBOX = false;
 
 // Production values, from the seller's Polar organization.
@@ -14,10 +19,17 @@ export const POLAR_PRODUCTION = Object.freeze({
   organizationId: "",
   // License-key benefit IDs that unlock Pro in this extension. A key for any
   // other product in the same organization is refused.
+  //
+  // Set each benefit's activation limit (5 for X Pro, 20 for the bundle)
+  // BEFORE the first sale and never add or lower one later: a browser
+  // activated while its key had no limit holds no activation, and adding a
+  // limit afterwards would lock every such install out on its next check.
   benefitIds: Object.freeze({
-    // "X API Usage Tracker Pro"
+    // Benefit "Pro license key for X API Usage Tracker" (key prefix ZEALOTX),
+    // on the product "Pro license for X API Usage Tracker (unofficial)".
+    // Required for a release.
     xPro: "",
-    // All-badges bundle
+    // All-badges bundle (key prefix ZEALOTALL). Optional until it goes on sale.
     bundle: "",
   }),
   // Hosted checkout link for the one-time Pro product.
@@ -26,7 +38,9 @@ export const POLAR_PRODUCTION = Object.freeze({
   portalUrl: "",
 });
 
-// Sandbox values, for local testing only.
+// Sandbox values, for local testing only. Must be empty whenever the file is
+// committed or packaged (the release check enforces this), so the store zip
+// never carries a sandbox identifier.
 export const POLAR_SANDBOX = Object.freeze({
   organizationId: "",
   benefitIds: Object.freeze({ xPro: "", bundle: "" }),
@@ -45,6 +59,12 @@ export const PRO_PRICE_LABEL = "$19";
 export const LICENSE_RECHECK_MS = 24 * 60 * 60 * 1000;
 export const LICENSE_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
 export const LICENSE_MANUAL_RECHECK_MS = 60 * 1000;
+// While Pro is paused (no successful check for the whole grace window), how
+// often to try again, so it returns soon after the browser is back online.
+export const LICENSE_PAUSED_RECHECK_MS = 30 * 60 * 1000;
+// A key Polar has rejected is re-checked daily for this long (in case the
+// seller re-enables it), then never again until the user acts.
+export const LICENSE_INVALID_GIVE_UP_MS = 30 * 24 * 60 * 60 * 1000;
 
 // chrome.storage.local keys owned by the Pro tier.
 export const STORAGE_KEYS = Object.freeze({
@@ -55,6 +75,15 @@ export const STORAGE_KEYS = Object.freeze({
   alertsFired: "proAlertsFired",
 });
 
+/**
+ * The one normaliser for Polar identifiers, used by the extension and by every
+ * release check: surrounding whitespace removed, lower case. Comparing ids any
+ * other way lets a value differing only in case or a pasted space slip past.
+ */
+export function normalizeId(value) {
+  return String(value ?? "").trim().toLowerCase();
+}
+
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -64,12 +93,16 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * @property {string} apiBase
  * @property {string} organizationId
  * @property {string[]} benefitIds   Allow-list; empty entries removed.
+ * @property {string} xProBenefitId  The X Pro benefit alone ("" if unset).
+ * @property {string} bundleBenefitId
  * @property {string} checkoutUrl
  * @property {string} portalUrl
  * @property {string} priceLabel
  * @property {number} recheckMs
  * @property {number} graceMs
  * @property {number} manualRecheckMs
+ * @property {number} pausedRecheckMs
+ * @property {number} invalidGiveUpMs
  */
 
 /** Builds the effective configuration from the constants above. */
@@ -78,18 +111,18 @@ export function buildProConfig({ sandbox = POLAR_USE_SANDBOX, production = POLAR
   return Object.freeze({
     sandbox: Boolean(sandbox),
     apiBase: sandbox ? POLAR_API_BASE_SANDBOX : POLAR_API_BASE_PRODUCTION,
-    organizationId: String(src?.organizationId || "").trim(),
-    benefitIds: Object.freeze(
-      Object.values(src?.benefitIds || {})
-        .map((id) => String(id || "").trim().toLowerCase())
-        .filter(Boolean)
-    ),
+    organizationId: normalizeId(src?.organizationId),
+    benefitIds: Object.freeze(Object.values(src?.benefitIds || {}).map(normalizeId).filter(Boolean)),
+    xProBenefitId: normalizeId(src?.benefitIds?.xPro),
+    bundleBenefitId: normalizeId(src?.benefitIds?.bundle),
     checkoutUrl: String(src?.checkoutUrl || "").trim(),
     portalUrl: String(src?.portalUrl || "").trim(),
     priceLabel: PRO_PRICE_LABEL,
     recheckMs: LICENSE_RECHECK_MS,
     graceMs: LICENSE_GRACE_MS,
     manualRecheckMs: LICENSE_MANUAL_RECHECK_MS,
+    pausedRecheckMs: LICENSE_PAUSED_RECHECK_MS,
+    invalidGiveUpMs: LICENSE_INVALID_GIVE_UP_MS,
   });
 }
 
@@ -106,6 +139,9 @@ export function proConfig() {
  * @param {Partial<ProConfig>} [overrides]
  */
 export function setProConfigForTests(overrides) {
+  // Inside the extension a page or the worker could otherwise swap the
+  // identifiers, so the override exists for Node tests only.
+  if (globalThis.chrome?.runtime?.id) throw new Error("setProConfigForTests is for tests only");
   active = overrides ? Object.freeze({ ...buildProConfig(), ...overrides }) : buildProConfig();
   return active;
 }

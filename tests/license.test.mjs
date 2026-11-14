@@ -28,8 +28,14 @@ function fakeFetch(responses) {
     if (!next) throw new Error("unexpected fetch");
     if (next === NOT_FOUND) return { status: 404, json: async () => NOT_FOUND.json };
     if (next.throws) throw new TypeError("network down");
+    if (next.hang) {
+      // Never answers; gives up only when the caller aborts.
+      return new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted"))));
+    }
+    const headers = Object.fromEntries(Object.entries(next.headers || {}).map(([k, v]) => [k.toLowerCase(), v]));
     return {
       status: next.status,
+      headers: { get: (name) => headers[String(name).toLowerCase()] ?? null },
       json: async () => {
         if (next.json === undefined) throw new SyntaxError("not json");
         return next.json;
@@ -147,6 +153,7 @@ test("a 422 is a bad request, not a verdict on the key: nothing is stored", asyn
   const r = await checkLicense("x", opts(f));
   assert.equal(r.reason, "network");
   assert.equal(r.license, undefined);
+  assert.equal(f.calls.length, 1);
 });
 
 test("a non-granted status is rejected", async () => {
@@ -163,6 +170,7 @@ test("network failure, server error and non-JSON never produce a license", async
     assert.equal(r.ok, false);
     assert.equal(r.reason, "network");
     assert.equal(r.license, undefined);
+    assert.equal(f.calls.length, 1, "no retry");
   }
 });
 
@@ -174,6 +182,7 @@ test("failed activation call for a server error is treated as unreachable", asyn
   const r = await checkLicense("KEY-7", opts(f));
   assert.equal(r.reason, "network");
   assert.equal(r.license, undefined);
+  assert.equal(f.calls.length, 2, "no second activate");
 });
 
 test("empty input and missing configuration make no request", async () => {
@@ -216,7 +225,7 @@ test("isProActive: grace window, clock skew and bad input", () => {
 });
 
 test("needsRecheck: due after the interval, never without a key, still for a rejected key", () => {
-  const cfg = { recheckMs: DAY };
+  const cfg = { recheckMs: DAY, graceMs: 14 * DAY };
   const lic = { ...emptyLicense(), key: "K", status: "active", validatedAt: NOW, checkedAt: NOW };
   assert.equal(needsRecheck(lic, NOW + DAY - 1, cfg), false);
   assert.equal(needsRecheck(lic, NOW + DAY, cfg), true);
@@ -295,15 +304,74 @@ test("a 403 from activate that is not about the limit reads as an invalid key", 
   assert.equal(r.reason, "invalid");
 });
 
-test("applyRecheck: an outage after the grace window does not postpone the next attempt", () => {
+const CADENCE = { recheckMs: DAY, pausedRecheckMs: 30 * 60000, graceMs: 14 * DAY, invalidGiveUpMs: 30 * DAY };
+
+test("while Pro is paused the key is retried every 30 minutes, not on every alarm", () => {
   const stored = { ...emptyLicense(), key: "K", status: "active", validatedAt: NOW - 15 * DAY, checkedAt: NOW - DAY };
   const outage = { ok: false, reason: "network", message: "" };
-  const lapsed = applyRecheck(stored, outage, NOW, { graceMs: 14 * DAY });
-  assert.equal(lapsed.checkedAt, NOW - DAY);
-  assert.equal(needsRecheck(lapsed, NOW + 180000, { recheckMs: DAY }), true);
+  const after = applyRecheck(stored, outage, NOW);
+  assert.equal(after.checkedAt, NOW); // every attempt is recorded
+  assert.equal(needsRecheck(after, NOW + 3 * 60000, CADENCE), false); // the next 3-minute alarm
+  assert.equal(needsRecheck(after, NOW + 29 * 60000, CADENCE), false);
+  assert.equal(needsRecheck(after, NOW + 30 * 60000, CADENCE), true);
+  // Over a day of 3-minute alarms that keep failing: 48 attempts, not 480.
+  let lic = after;
+  let attempts = 0;
+  for (let t = NOW + 3 * 60000; t <= NOW + DAY; t += 3 * 60000) {
+    if (needsRecheck(lic, t, CADENCE)) {
+      attempts++;
+      lic = applyRecheck(lic, outage, t);
+    }
+  }
+  assert.ok(attempts <= 48, `attempts ${attempts}`);
+});
 
-  const within = applyRecheck({ ...stored, validatedAt: NOW - DAY }, outage, NOW, { graceMs: 14 * DAY });
-  assert.equal(within.checkedAt, NOW);
+test("a check that fails on the last day of grace does not keep Pro paused for a day", () => {
+  // Last successful check 13.9 days ago; the failed attempt is recorded now.
+  const lic = applyRecheck(
+    { ...emptyLicense(), key: "K", status: "active", validatedAt: NOW - 13.9 * DAY, checkedAt: NOW - DAY },
+    { ok: false, reason: "network", message: "" },
+    NOW
+  );
+  const graceEnds = lic.validatedAt + 14 * DAY;
+  // Within the window: the daily cadence applies.
+  assert.equal(needsRecheck(lic, graceEnds - 1, CADENCE), false);
+  // Once paused, the next attempt is at most 30 minutes after the last one.
+  assert.equal(needsRecheck(lic, Math.max(graceEnds + 1, NOW + 30 * 60000), CADENCE), true);
+});
+
+test("Retry-After is honoured: no check before it, and it is capped at a day", async () => {
+  const f = fakeFetch([{ status: 429, json: {}, headers: { "Retry-After": "600" } }]);
+  const stored = { ...emptyLicense(), key: "K", status: "active", validatedAt: NOW - DAY, checkedAt: NOW - DAY };
+  const r = await checkLicense("K", opts(f, { previous: stored, allowActivate: false }));
+  assert.equal(r.reason, "network");
+  assert.equal(r.retryAfterUntil, NOW + 600000);
+  const lic = applyRecheck(stored, r, NOW);
+  assert.equal(lic.retryAfterUntil, NOW + 600000);
+  assert.equal(needsRecheck(lic, NOW + DAY + 1, { ...CADENCE, recheckMs: 0 }), true);
+  assert.equal(needsRecheck(lic, NOW + 599999, { ...CADENCE, recheckMs: 0 }), false);
+
+  const huge = fakeFetch([{ status: 429, json: {}, headers: { "Retry-After": "99999999" } }]);
+  const r2 = await checkLicense("K", opts(huge, { previous: stored, allowActivate: false }));
+  assert.equal(r2.retryAfterUntil, NOW + DAY);
+  // A successful check clears it.
+  const ok = fakeFetch([{ status: 200, json: { benefit_id: BENEFIT, status: "granted" } }]);
+  const r3 = await checkLicense("K", opts(ok, { previous: lic }));
+  assert.equal(applyRecheck(lic, r3, NOW).retryAfterUntil, null);
+});
+
+test("a rejected key is re-checked daily for 30 days after the first rejection, then never", async () => {
+  const stored = { ...emptyLicense(), key: "K", status: "active", validatedAt: NOW - DAY, checkedAt: NOW - DAY };
+  const first = applyRecheck(stored, await checkLicense("K", opts(fakeFetch([NOT_FOUND]), { previous: stored, allowActivate: false })), NOW);
+  assert.equal(first.status, "invalid");
+  assert.equal(first.invalidSince, NOW);
+  // A later rejection keeps the first date.
+  const again = applyRecheck(first, await checkLicense("K", opts(fakeFetch([NOT_FOUND]), { previous: first, allowActivate: false })), NOW + 10 * DAY);
+  assert.equal(again.invalidSince, NOW);
+  assert.equal(needsRecheck(again, NOW + 11 * DAY, CADENCE), true);
+  assert.equal(needsRecheck(again, NOW + 30 * DAY - 1, CADENCE), true);
+  assert.equal(needsRecheck(again, NOW + 30 * DAY, CADENCE), false);
+  assert.equal(needsRecheck(again, NOW + 400 * DAY, CADENCE), false);
 });
 
 test("releaseActivation posts the activation to deactivate and tolerates failure", async () => {
@@ -339,9 +407,93 @@ test("a key for a different product is refused without using a seat", async () =
   assert.equal("benefit_id" in f.calls[0].body, false);
 });
 
-test("a granted answer with no benefit id is refused", async () => {
-  const f = fakeFetch([{ status: 200, json: { status: "granted" } }]);
-  assert.equal((await checkLicense("KEY-20", opts(f))).reason, "wrong_product");
+test("a 200 off Polar's schema is not a verdict: nothing is stored, nothing is retried", async () => {
+  for (const json of [
+    {},
+    [],
+    { status: "granted" },
+    { status: "granted", benefit_id: null },
+    { status: "granted", benefit_id: "" },
+    { status: "granted", benefit_id: 42 },
+    { benefit_id: BENEFIT },
+    { benefit_id: BENEFIT, status: "pending" },
+    { benefit_id: BENEFIT, status: "GRANTED" },
+  ]) {
+    const f = fakeFetch([{ status: 200, json }]);
+    const r = await checkLicense("KEY-20", opts(f));
+    assert.equal(r.reason, "network", JSON.stringify(json));
+    assert.equal(r.license, undefined);
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test("a re-check answered off schema keeps a stored active license active", async () => {
+  const stored = { ...emptyLicense(), key: "KEY-26", status: "active", validatedAt: NOW - DAY, checkedAt: NOW - DAY };
+  for (const json of [{ status: "granted" }, {}]) {
+    const f = fakeFetch([{ status: 200, json }]);
+    const r = await checkLicense("KEY-26", opts(f, { previous: stored, allowActivate: false }));
+    const after = applyRecheck(stored, r, NOW);
+    assert.equal(after.status, "active");
+    assert.equal(after.validatedAt, NOW - DAY);
+    assert.equal(isProActive(after, NOW, GRACE), true);
+  }
+});
+
+test("revoked and disabled are verdicts", async () => {
+  for (const status of ["revoked", "disabled"]) {
+    const r = await checkLicense("KEY-27", opts(fakeFetch([{ status: 200, json: { status, benefit_id: BENEFIT } }])));
+    assert.equal(r.reason, "invalid");
+    assert.equal(r.license.status, "invalid");
+  }
+});
+
+test("a key whose expiry has passed is refused, not unlocked", async () => {
+  const f = fakeFetch([{ status: 200, json: { benefit_id: BENEFIT, status: "granted", limit_activations: 5, expires_at: "2026-11-01T00:00:00Z" } }]);
+  const r = await checkLicense("KEY-28", opts(f));
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "expired");
+  assert.equal(f.calls.length, 1, "no seat claimed for an expired key");
+});
+
+test("the activation fallback runs only on Polar's own not-found", async () => {
+  const previous = { ...emptyLicense(), key: "KEY-29", status: "active", activationId: "act-29", validatedAt: NOW - DAY };
+  for (const response of [{ status: 404, json: { detail: "Not Found" } }, { status: 500, json: {} }, { status: 429, json: {} }]) {
+    const f = fakeFetch([response]);
+    const r = await checkLicense("KEY-29", opts(f, { previous, allowActivate: false }));
+    assert.equal(r.reason, "network");
+    assert.equal(f.calls.length, 1, "no fallback request");
+  }
+});
+
+test("a disabled key keeps this browser's activation, so it returns when re-enabled", async () => {
+  const previous = { ...emptyLicense(), key: "KEY-31", status: "active", activationId: "act-31", validatedAt: NOW - DAY };
+  const down = fakeFetch([NOT_FOUND, NOT_FOUND]);
+  const r = await checkLicense("KEY-31", opts(down, { previous, allowActivate: false }));
+  assert.equal(r.reason, "invalid");
+  assert.equal(r.license.activationId, "act-31");
+  assert.equal(down.calls[1].body.activation_id, undefined);
+  // The fallback answered something other than 200 or not-found: keep it too.
+  const flaky = fakeFetch([NOT_FOUND, { status: 503, json: {} }]);
+  const r2 = await checkLicense("KEY-31", opts(flaky, { previous, allowActivate: false }));
+  assert.equal(r2.reason, "network");
+  // Re-enabled: validate with the kept activation succeeds, no new seat.
+  const up = fakeFetch([{ status: 200, json: { benefit_id: BENEFIT, status: "granted", limit_activations: 5 } }]);
+  const r3 = await checkLicense("KEY-31", opts(up, { previous: r.license, allowActivate: false }));
+  assert.equal(r3.ok, true);
+  assert.equal(r3.license.activationId, "act-31");
+  assert.equal(up.calls.length, 1);
+});
+
+test("a request that never answers times out as could-not-check", async () => {
+  const f = fakeFetch([{ hang: true }]);
+  const started = Date.now();
+  const r = await checkLicense("KEY-32", opts(f, { timeoutMs: 30 }));
+  assert.equal(r.reason, "network");
+  assert.equal(r.license, undefined);
+  assert.ok(Date.now() - started < 2000);
+  const rel = fakeFetch([{ hang: true }]);
+  const lic = { ...emptyLicense(), key: "KEY-32", status: "active", activationId: "act-32", validatedAt: NOW };
+  assert.equal(await releaseActivation(lic, { fetchImpl: rel.impl, apiBase: BASE, organizationId: ORG, timeoutMs: 30 }), false);
 });
 
 test("the bundle benefit unlocks Pro, whatever its letter case", async () => {
@@ -407,6 +559,7 @@ test("an activate error that is not Polar's verdict uses no seat and stores noth
     const r = await checkLicense("KEY-25", opts(f));
     assert.equal(r.reason, "network");
     assert.equal(r.license, undefined);
+    assert.equal(f.calls.length, 2, "no second activate");
   }
 });
 

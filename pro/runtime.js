@@ -10,6 +10,7 @@ import {
   applyRecheck,
   checkLicense,
   isProActive,
+  licenseState,
   needsRecheck,
   normalizeLicense,
   releaseActivation,
@@ -118,9 +119,12 @@ async function deliver(alerts, settings, accountName) {
 
 /**
  * Called after every successful usage refresh.
- * History is recorded for everyone (it never leaves the device) so that the
- * chart has data from day one if the user later unlocks Pro. Alerts run only
- * while Pro is active.
+ * Does nothing at all unless Pro is active: the daily spend history is
+ * recorded only from the moment a key is activated (the Activate step tells
+ * the user so), and alerts run only for Pro. A free user's data handling is
+ * exactly that of the free version. If Pro lapses or the key is removed,
+ * recording stops; what was recorded stays on the device until the user
+ * deletes it or removes the extension.
  */
 export async function runProCycle({ state, spend, eventUsage, now }) {
   const today = utcDay(now);
@@ -131,6 +135,7 @@ export async function runProCycle({ state, spend, eventUsage, now }) {
     K.alertSettings,
     K.alertsFired,
   ]);
+  if (!isProActive(stored[K.license], now, { graceMs: proConfig().graceMs })) return;
 
   // History and alert bookkeeping belong to one developer account. If the
   // user signs in to the Console as a different one, start both afresh rather
@@ -146,8 +151,6 @@ export async function runProCycle({ state, spend, eventUsage, now }) {
   if (accountId != null) writes[K.historyAccount] = accountId;
   if (switched) writes[K.alertsFired] = {};
   await chrome.storage.local.set(writes);
-
-  if (!isProActive(stored[K.license], now, { graceMs: proConfig().graceMs })) return;
 
   const settings = normalizeAlertSettings(stored[K.alertSettings]);
   // With nowhere to send them, alerts are not evaluated at all: otherwise they
@@ -178,53 +181,67 @@ export async function runProCycle({ state, spend, eventUsage, now }) {
   }
 }
 
-/** Re-validates a stored key about once a day. Safe to call on every alarm. */
+const cadence = () => {
+  const c = proConfig();
+  return { recheckMs: c.recheckMs, pausedRecheckMs: c.pausedRecheckMs, graceMs: c.graceMs, invalidGiveUpMs: c.invalidGiveUpMs };
+};
+
+/**
+ * Re-validates a stored key when it is due (about daily; every 30 minutes
+ * while Pro is paused; daily for 30 days after a rejection, then never).
+ * Safe to call on every alarm.
+ */
 export function maybeRecheckLicense(now) {
   if (!isProConfigured()) return Promise.resolve();
   return serializeLicenseOp(async () => {
     const license = await readLicense();
-    if (!needsRecheck(license, now, { recheckMs: proConfig().recheckMs })) return;
+    if (!needsRecheck(license, now, cadence())) return;
     await recheck(license, now);
   });
 }
 
 async function recheck(license, now) {
   const result = await checkLicense(license.key, { ...polar(), now, previous: license, allowActivate: false });
-  await chrome.storage.local.set({
-    [K.license]: applyRecheck(license, result, now, { graceMs: proConfig().graceMs }),
-  });
+  await chrome.storage.local.set({ [K.license]: applyRecheck(license, result, now) });
   return result;
 }
 
-// The popup's "Check again": one request at most per minute, however often it
-// is pressed, and never a second one while a check is already running.
-let lastManualCheckAt = 0;
-
+// The popup's "Check again": at most one request a minute however often it is
+// pressed (the limit is the stored checkedAt, so it survives the service
+// worker restarting), never while Polar's Retry-After runs, and never a second
+// request while a check is already in progress.
 function recheckNow(now) {
   return serializeLicenseOp(async () => {
     const license = await readLicense();
     if (!license.key || !isProConfigured()) return { ok: false, message: "No key to check.", status: await proStatus(now) };
-    const last = Math.max(lastManualCheckAt, license.checkedAt ?? 0);
-    if (now >= last && now - last < proConfig().manualRecheckMs) {
+    if (license.retryAfterUntil != null && now < license.retryAfterUntil) {
+      return { ok: false, message: "Polar asked for a short wait. Try again in a few minutes.", status: await proStatus(now) };
+    }
+    const last = license.checkedAt;
+    if (last != null && now >= last && now - last < proConfig().manualRecheckMs) {
       return { ok: false, message: "Checked a moment ago. Try again in a minute.", status: await proStatus(now) };
     }
-    lastManualCheckAt = now;
     const result = await recheck(license, now);
-    return { ok: result.ok, message: result.message, status: await proStatus(now) };
+    const status = await proStatus(now);
+    return { ok: result.ok && status.active, message: result.message, status };
   });
 }
 
 // ─── Popup messages ─────────────────────────────────────────────────────────
 
 async function proStatus(now) {
-  const stored = await chrome.storage.local.get([K.license, K.alertSettings]);
+  const stored = await chrome.storage.local.get([K.license, K.alertSettings, K.history]);
   const license = normalizeLicense(stored[K.license]);
   const settings = normalizeAlertSettings(stored[K.alertSettings]);
+  const days = stored[K.history]?.days;
   return {
     configured: isProConfigured(),
     active: isProActive(license, now, { graceMs: proConfig().graceMs }),
     licenseStatus: license.status,
+    licenseState: licenseState(license, now, { graceMs: proConfig().graceMs }),
+    licenseExpiresAt: license.expiresAt,
     licenseDisplay: license.displayKey,
+    historyDays: days && typeof days === "object" ? Object.keys(days).length : 0,
     checkoutUrl: proConfig().checkoutUrl,
     portalUrl: proConfig().portalUrl,
     price: proConfig().priceLabel,
@@ -234,22 +251,30 @@ async function proStatus(now) {
   };
 }
 
+const VERDICTS = new Set(["invalid", "wrong_product", "expired"]);
+
 function activate(key, now) {
   return serializeLicenseOp(async () => {
     const current = await readLicense();
     const result = await checkLicense(key, { ...polar(), now, previous: current });
     if (result.ok) {
-      // Switching to a different key: give the old key's seat back.
-      if (current.key && current.key !== result.license.key) await releaseActivation(current, polar());
+      // Store the new license first: if releasing the old seat hangs or the
+      // worker is stopped, the new key's seat is still recorded here.
       await chrome.storage.local.set({ [K.license]: result.license });
       // Start alerts from a clean slate for a newly unlocked install.
       if (current.status !== "active") await chrome.storage.local.remove(K.alertsFired);
-    } else if (result.license && (result.reason === "invalid" || result.reason === "wrong_product") && result.license.key === current.key) {
+      // Switching to a different key: give the old key's seat back.
+      if (current.key && current.key !== result.license.key) await releaseActivation(current, polar());
+    } else if (result.license && VERDICTS.has(result.reason) && result.license.key === current.key) {
       // Only a rejection of the key already stored is recorded (a real lapse).
       // A mistyped or over-limit key leaves storage exactly as it was.
-      await chrome.storage.local.set({ [K.license]: result.license });
+      await chrome.storage.local.set({ [K.license]: applyRecheck(current, result, now) });
     }
-    return { ok: result.ok, reason: result.reason, message: result.message, status: await proStatus(now) };
+    const status = await proStatus(now);
+    // "Unlocked" only if Pro really is on now.
+    const ok = result.ok && status.active;
+    const message = ok || !result.ok ? result.message : "That key is not active right now.";
+    return { ok, reason: ok ? result.reason : result.ok ? "inactive" : result.reason, message, status };
   });
 }
 
@@ -259,6 +284,13 @@ function removeLicense(now) {
     await chrome.storage.local.remove([K.license, K.alertsFired]);
     return proStatus(now);
   });
+}
+
+// Deletes the recorded spend history. Allowed whatever the Pro state, so a
+// user whose Pro lapsed can still clear what was kept.
+async function deleteHistory(now) {
+  await chrome.storage.local.remove([K.history, K.historyAccount]);
+  return proStatus(now);
 }
 
 async function saveSettings(raw, now) {
@@ -305,6 +337,8 @@ export function handleProMessage(msg, now) {
       return recheckNow(now);
     case "PRO_REMOVE_LICENSE":
       return removeLicense(now);
+    case "PRO_DELETE_HISTORY":
+      return deleteHistory(now);
     case "PRO_SAVE_SETTINGS":
       return saveSettings(msg.settings, now);
     case "PRO_TEST_ALERT":

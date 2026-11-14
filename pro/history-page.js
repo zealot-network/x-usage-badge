@@ -124,16 +124,47 @@ async function load() {
   usageState = stored?.usageState ?? null;
 }
 
+// Two clicks: the first arms the button, the second deletes.
+function armDelete(button, after) {
+  let armed = false;
+  button.addEventListener("click", async () => {
+    if (!armed) {
+      armed = true;
+      button.textContent = "Click again to delete";
+      return;
+    }
+    button.disabled = true;
+    const resp = await send({ type: "PRO_DELETE_HISTORY" });
+    button.disabled = false;
+    armed = false;
+    button.textContent = resp ? "Deleted" : "Delete history";
+    if (resp) after(resp);
+  });
+}
+
 async function init() {
   const status = await send({ type: "PRO_GET" });
   if (!status?.active) {
     $("locked").hidden = false;
+    // History recorded while Pro was on is kept after it lapses; it can be
+    // deleted here even without Pro.
+    if (status?.historyDays > 0) {
+      $("locked-kept").hidden = false;
+      $("locked-kept-text").textContent = `${status.historyDays} day${status.historyDays === 1 ? "" : "s"} of spend history from earlier Pro use are kept in this browser.`;
+      armDelete($("locked-delete"), () => {
+        $("locked-kept").hidden = true;
+      });
+    }
     return;
   }
   await load();
   $("content").hidden = false;
   render();
 
+  armDelete($("delete"), async () => {
+    await load();
+    render();
+  });
   $("download").addEventListener("click", download);
   for (const btn of document.querySelectorAll(".range button")) {
     btn.addEventListener("click", () => {
