@@ -16,7 +16,7 @@ export const POLAR_USE_SANDBOX = false;
 // Production values, from the seller's Polar organization.
 export const POLAR_PRODUCTION = Object.freeze({
   // Organization ID (a version-4 UUID): Polar → Settings → General.
-  organizationId: "",
+  organizationId: "347c1803-94d3-4c0b-91e6-8486f807eb70",
   // License-key benefit IDs that unlock Pro in this extension. A key for any
   // other product in the same organization is refused.
   //
@@ -25,17 +25,18 @@ export const POLAR_PRODUCTION = Object.freeze({
   // activated while its key had no limit holds no activation, and adding a
   // limit afterwards would lock every such install out on its next check.
   benefitIds: Object.freeze({
-    // Benefit "Pro license key for X API Usage Tracker" (key prefix ZEALOTX),
-    // on the product "Pro license for X API Usage Tracker (unofficial)".
-    // Required for a release.
-    xPro: "",
-    // All-badges bundle (key prefix ZEALOTALL). Optional until it goes on sale.
-    bundle: "",
+    // Benefit "Pro license key for X API Usage Tracker" (key prefix ZEALOTX,
+    // 5 activations, no expiry), on the product "Pro license for X API Usage
+    // Tracker (unofficial)", $19 one-time. Required for a release.
+    xPro: "6975c298-01d4-4c12-be65-65605950cdf9",
+    // All-badges bundle (key prefix ZEALOTALL, 20 activations). Not attached
+    // to a product yet, so no real bundle key exists until it goes on sale.
+    bundle: "196374c8-b297-44d6-8e53-a71a8b897076",
   }),
   // Hosted checkout link for the one-time Pro product.
-  checkoutUrl: "",
+  checkoutUrl: "https://buy.polar.sh/polar_cl_qIBGNmov1yL6Xp7ivxgqFqWxmdL1xTC0JedNZ023PJG",
   // The buyer's purchases page, where keys are shown and seats can be freed.
-  portalUrl: "",
+  portalUrl: "https://polar.sh/zealot/portal",
 });
 
 // Sandbox values, for local testing only. Must be empty whenever the file is
