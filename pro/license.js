@@ -301,7 +301,12 @@ export async function checkLicense(key, { fetchImpl, apiBase, organizationId, be
     // validation that succeeds proves the seat is gone: if the key itself is
     // not found either, the activation is kept, so a key that is disabled and
     // later re-enabled gets this browser's own seat back.
-    if (isKeyNotFound(res) && activationId) {
+    //
+    // A background re-check of a key Polar has already rejected skips that
+    // second request: one request a day is enough to notice a re-enabled key
+    // on its own seat, and re-entering the key in the popup still falls back.
+    const alreadyRejected = sameKey && prev.status === "invalid" && !allowActivate;
+    if (isKeyNotFound(res) && activationId && !alreadyRejected) {
       res = await post(validateUrl, { key: entered, organization_id: organizationId });
       if (res.status === 200) {
         activationId = null;

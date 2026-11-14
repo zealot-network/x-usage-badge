@@ -580,3 +580,37 @@ test("re-entering a stored key in different case reuses its activation", async (
   assert.equal(f.calls.length, 1);
   assert.equal(f.calls[0].body.activation_id, "act-30");
 });
+
+test("a background re-check of an already rejected key sends one request, and keeps its activation", async () => {
+  const stored = { ...emptyLicense(), key: "KEY-33", status: "invalid", activationId: "act-33", invalidSince: NOW - DAY, checkedAt: NOW - DAY };
+  const f = fakeFetch([NOT_FOUND]);
+  const r = await checkLicense("KEY-33", opts(f, { previous: stored, allowActivate: false }));
+  assert.equal(f.calls.length, 1, "no fallback request");
+  assert.equal(f.calls[0].body.activation_id, "act-33");
+  assert.equal(r.reason, "invalid");
+  assert.equal(r.license.activationId, "act-33");
+  // Re-enabled on its own seat: back with that one request.
+  const up = fakeFetch([{ status: 200, json: { benefit_id: BENEFIT, status: "granted", limit_activations: 5 } }]);
+  const back = await checkLicense("KEY-33", opts(up, { previous: stored, allowActivate: false }));
+  assert.equal(back.ok, true);
+  assert.equal(back.license.activationId, "act-33");
+  // Re-entered by the user: the fallback still runs, so a freed seat is re-claimed.
+  const entered = fakeFetch([NOT_FOUND, { status: 200, json: { benefit_id: BENEFIT, status: "granted", limit_activations: 5 } }, { status: 200, json: { id: "act-34" } }]);
+  const again = await checkLicense("KEY-33", opts(entered, { previous: stored }));
+  assert.equal(again.ok, true);
+  assert.equal(again.license.activationId, "act-34");
+  assert.equal(entered.calls.length, 3);
+});
+
+test("over the 30 days after a refund, a key holding an activation costs one request a day", () => {
+  // Counted with the cadence rules rather than the network: 30 checks, one request each.
+  let lic = { ...emptyLicense(), key: "K", status: "invalid", activationId: "act", invalidSince: NOW, checkedAt: NOW };
+  let checks = 0;
+  for (let t = NOW + 3 * 60000; t <= NOW + 40 * DAY; t += 3 * 60000) {
+    if (needsRecheck(lic, t, CADENCE)) {
+      checks++;
+      lic = { ...lic, checkedAt: t };
+    }
+  }
+  assert.equal(checks, 29);
+});
