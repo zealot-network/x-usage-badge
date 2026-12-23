@@ -249,18 +249,18 @@ function paintIcon(ctx, size, fillPct) {
     ctx.stroke();
   }
 
-  // Brand X glyph — slightly smaller, corners gently filleted so it’s not a pixel-perfect logo.
+  // The X mark, with heavily rounded corners.
   const markScale = size * 0.0225;
   ctx.save();
   ctx.translate(cx, cy);
   ctx.scale(markScale, markScale);
   ctx.translate(-12, -12);
   ctx.fillStyle = ICON_MARK;
-  ctx.fill(buildRoundedXMark(0.95), "evenodd");
+  ctx.fill(buildRoundedXMark(3.2), "evenodd");
   ctx.restore();
 }
 
-/** Filleted brand-X path in 24×24 space (outer + cutout). */
+/** Rounded X path in 24×24 space (outer + cutout). */
 function buildRoundedXMark(radius) {
   const OUTER = [
     [18.244, 2.25], [21.552, 2.25], [14.325, 10.51], [22.827, 21.75],
@@ -288,8 +288,8 @@ function addFilletedPolygon(path, pts, radius) {
     const v2y = nxt[1] - cur[1];
     const l1 = Math.hypot(v1x, v1y) || 1;
     const l2 = Math.hypot(v2x, v2y) || 1;
-    const d1 = Math.min(radius, l1 * 0.4);
-    const d2 = Math.min(radius, l2 * 0.4);
+    const d1 = Math.min(radius, l1 * 0.5);
+    const d2 = Math.min(radius, l2 * 0.5);
     const p1x = cur[0] + (v1x / l1) * d1;
     const p1y = cur[1] + (v1y / l1) * d1;
     const p2x = cur[0] + (v2x / l2) * d2;
