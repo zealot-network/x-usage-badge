@@ -471,7 +471,7 @@ function render(state) {
     if (eventsEl) eventsEl.style.display = "none";
   }
 
-  updatePro(state, { hidden: showPrompt });
+  updatePro(state);
 
   $("meta-label").textContent = formatLastUpdated(state.lastUpdated);
 }

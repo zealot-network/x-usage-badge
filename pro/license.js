@@ -28,10 +28,14 @@
  * @property {License} [license]  Present when ok, and when a stored key was rejected.
  * @property {string} message     Plain-English line for the UI.
  * @property {number} [retryAfterUntil]  On a 429 that named a wait (epoch ms).
+ * @property {boolean} [seatMayBeUsed]  The activate request got no usable answer.
  */
 
 // A request that has not answered by then counts as "could not check".
 export const LICENSE_REQUEST_TIMEOUT_MS = 15_000;
+// Longer for the request that claims a seat: giving up on it early can leave a
+// seat taken at Polar that this browser knows nothing about.
+export const LICENSE_ACTIVATE_TIMEOUT_MS = 30_000;
 // The longest wait a Retry-After header is allowed to impose.
 const MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 
@@ -237,9 +241,10 @@ const isKeyNotFound = (res) => res.status === 404 && res.json?.error === "Resour
  *   re-checks: a seat is only ever claimed when the user enters the key, so a
  *   seat the buyer freed in Polar is not silently taken back.
  * @param {number} [opts.timeoutMs]  Per request; defaults to 15 s.
+ * @param {number} [opts.activateTimeoutMs]  For the activate request; defaults to 30 s.
  * @returns {Promise<CheckResult>}
  */
-export async function checkLicense(key, { fetchImpl, apiBase, organizationId, benefitIds, now, previous, allowActivate = true, timeoutMs = LICENSE_REQUEST_TIMEOUT_MS }) {
+export async function checkLicense(key, { fetchImpl, apiBase, organizationId, benefitIds, now, previous, allowActivate = true, timeoutMs = LICENSE_REQUEST_TIMEOUT_MS, activateTimeoutMs = LICENSE_ACTIVATE_TIMEOUT_MS }) {
   const entered = normalizeKey(key);
   if (!entered || entered.length > 200) {
     return {
@@ -289,7 +294,15 @@ export async function checkLicense(key, { fetchImpl, apiBase, organizationId, be
     }
     return out;
   };
-  const post = (url, body) => postJson(fetchImpl, url, body, { timeoutMs, now });
+  // The activate request was sent, but whether Polar carried it out is unknown.
+  const activateUnanswered = () => ({
+    ok: false,
+    reason: "network",
+    seatMayBeUsed: true,
+    message:
+      "Polar's answer did not arrive, so Pro is not unlocked yet. This attempt may have used one of your key's seats. You can free an unused seat on your Polar purchases page. Try again in a minute.",
+  });
+  const post = (url, body, ms = timeoutMs) => postJson(fetchImpl, url, body, { timeoutMs: ms, now });
 
   try {
     const body = { key: entered, organization_id: organizationId };
@@ -340,11 +353,16 @@ export async function checkLicense(key, { fetchImpl, apiBase, organizationId, be
       return rejected("invalid", "This browser's seat for the key was released. Enter the key again to use it here.");
     }
     if (limit != null && !activationId) {
-      const act = await post(activateUrl, {
-        key: entered,
-        organization_id: organizationId,
-        label: ACTIVATION_LABEL,
-      });
+      let act;
+      try {
+        act = await post(
+          activateUrl,
+          { key: entered, organization_id: organizationId, label: ACTIVATION_LABEL },
+          activateTimeoutMs
+        );
+      } catch {
+        return activateUnanswered();
+      }
       if (act.status === 200 && act.json?.id) {
         activationId = String(act.json.id);
         const activatedBenefit = act.json.license_key?.benefit_id;
@@ -367,6 +385,10 @@ export async function checkLicense(key, { fetchImpl, apiBase, organizationId, be
         return rejected("invalid", NOT_RECOGNISED);
       } else if (isKeyNotFound(act)) {
         return rejected("invalid", NOT_RECOGNISED);
+      } else if (act.status === 200 || act.status >= 500) {
+        // A reply cut short, or a gateway giving up on Polar: the seat may
+        // have been claimed all the same.
+        return activateUnanswered();
       } else {
         return unreachable(act);
       }
@@ -420,22 +442,29 @@ export function applyRecheck(stored, result, now) {
 
 /**
  * Releases this install's activation so the seat can be used elsewhere.
- * Best effort: failures are ignored, the buyer can also free seats in Polar.
- * @returns {Promise<boolean>} true when Polar confirmed the release.
+ * Best effort: there is no retry, the buyer can also free seats in Polar.
+ * @returns {Promise<{ released: boolean, retryAfterUntil: number|null }>}
+ *   released: Polar confirmed the release, or no longer knows the activation
+ *   (the buyer already freed the seat). retryAfterUntil: the end of any wait
+ *   Polar asked for (epoch ms); known only when "now" is given.
  */
-export async function releaseActivation(license, { fetchImpl, apiBase, organizationId, timeoutMs = LICENSE_REQUEST_TIMEOUT_MS }) {
+export async function releaseActivation(license, { fetchImpl, apiBase, organizationId, now = NaN, timeoutMs = LICENSE_REQUEST_TIMEOUT_MS }) {
   const lic = normalizeLicense(license);
-  if (!lic.key || !lic.activationId || !organizationId) return false;
+  const failed = { released: false, retryAfterUntil: null };
+  if (!lic.key || !lic.activationId || !organizationId) return failed;
   try {
     const base = String(apiBase).replace(/\/+$/, "");
     const res = await postJson(
       fetchImpl,
       `${base}/v1/customer-portal/license-keys/deactivate`,
       { key: lic.key, organization_id: organizationId, activation_id: lic.activationId },
-      { timeoutMs }
+      { timeoutMs, now }
     );
-    return res.status >= 200 && res.status < 300;
+    return {
+      released: (res.status >= 200 && res.status < 300) || isKeyNotFound(res),
+      retryAfterUntil: res.status === 429 && res.retryAfterMs != null && Number.isFinite(now) ? now + res.retryAfterMs : null,
+    };
   } catch {
-    return false;
+    return failed;
   }
 }

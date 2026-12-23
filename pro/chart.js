@@ -22,6 +22,8 @@
  * @property {string|number|null} [today=null]  Today as "YYYY-MM-DD" (UTC),
  *   or epoch ms. That bar is drawn lighter because the day is still partial.
  * @property {number} [maxBars=30]  Only the last maxBars rows are drawn.
+ * @property {string} [emptyText="No spend history yet"]  Shown instead of a
+ *   chart when no row has a spend figure.
  */
 
 /**
@@ -138,9 +140,9 @@ function toDayString(v) {
   return Number.isFinite(d.getTime()) ? d.toISOString().slice(0, 10) : null;
 }
 
-function placeholderSvg(width, height) {
+function placeholderSvg(width, height, emptyText) {
   const h = Math.min(height, 40);
-  const msg = "No spend history yet";
+  const msg = escapeText(emptyText || "No spend history yet");
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" class="xub-chart xub-chart-empty" ` +
     `width="${px(width)}" height="${px(h)}" viewBox="0 0 ${px(width)} ${px(h)}" ` +
@@ -207,7 +209,7 @@ export function renderSpendChart(rows, options) {
   const data = all.slice(-maxBars);
 
   const known = data.filter((d) => d.value != null);
-  if (known.length === 0) return placeholderSvg(width, height);
+  if (known.length === 0) return placeholderSvg(width, height, opts.emptyText);
 
   let total = 0;
   let peak = known[0];

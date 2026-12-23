@@ -35,6 +35,15 @@ export function spendSeries(history, today, days = 45) {
     .map((r) => ({ date: r.date, usd: r.spendUsd }));
 }
 
+/**
+ * What the chart says when no day of its window has a spend figure: whether
+ * nothing was ever recorded, or only outside the window.
+ */
+export function emptyChartText(history, { today, days }) {
+  const recorded = historyRows(history, { to: today }).some((r) => r.spendUsd != null);
+  return recorded ? `No spend recorded in the last ${days} days` : "No spend history yet";
+}
+
 /** Forecast for the current cycle from the extension's usage state and history. */
 export function deriveForecast(state, history, now) {
   const today = utcDay(now);
@@ -76,4 +85,69 @@ export function webhookTarget(url) {
   const t = WEBHOOK_TARGETS.find((w) => u.hostname === w.host && u.pathname.startsWith(w.pathPrefix));
   if (!t || u.pathname.length <= t.pathPrefix.length) return null;
   return { pattern: t.pattern, name: t.name };
+}
+
+/** The most spend cap thresholds the alert settings keep (see pro/alerts.js). */
+export const MAX_SPEND_THRESHOLDS = 6;
+
+/**
+ * Reads the thresholds field. Accepts "50, 80, 100", "50% 80%" and "50;80":
+ * anything that reads as numbers.
+ * @returns {{ values: number[], error: string|null }}
+ */
+export function parseThresholds(text) {
+  const tokens = String(text ?? "").split(/[\s,;]+/).filter(Boolean);
+  const parsed = tokens.map((t) => parseFloat(t)).filter((n) => Number.isFinite(n) && n >= 1 && n <= 500);
+  if (parsed.length !== tokens.length) {
+    return { values: [], error: "Thresholds must be percentages between 1 and 500, such as 50, 80, 100." };
+  }
+  // Counted as they are stored: whole percentages, without repeats.
+  const values = [...new Set(parsed.map((n) => Math.round(n)))];
+  if (values.length > MAX_SPEND_THRESHOLDS) {
+    return {
+      values: [],
+      error: `You can set up to ${MAX_SPEND_THRESHOLDS} different thresholds, and you entered ${values.length}. Nothing was saved. Remove ${values.length - MAX_SPEND_THRESHOLDS} and save again.`,
+    };
+  }
+  return { values, error: null };
+}
+
+// ─── Kept history ───────────────────────────────────────────────────────────
+
+/**
+ * Says what spend history is stored, from the counts in the Pro status.
+ * @param {{ historyDays?: number, historyAccounts?: number }|null} status
+ *   historyDays: days stored for the current account; historyAccounts: how many
+ *   accounts have any.
+ * @returns {string} "" when nothing is stored.
+ */
+export function keptHistoryText(status) {
+  const days = status?.historyDays || 0;
+  const others = (status?.historyAccounts || 0) - (days > 0 ? 1 : 0);
+  const accounts = `${others} X developer account${others === 1 ? " that is" : "s that are"} not signed in now`;
+  if (days > 0) {
+    const kept = `${days} day${days === 1 ? "" : "s"} of spend history from Pro ${days === 1 ? "is" : "are"} kept in this browser`;
+    return others > 0 ? `${kept} for the current X developer account. History is also kept for ${accounts}.` : `${kept}.`;
+  }
+  return others > 0 ? `Spend history from Pro is kept in this browser for ${accounts}.` : "";
+}
+
+/**
+ * Wording for the delete control. Deleting clears every account's history, so
+ * it says so whenever that is more than the history of the current account.
+ */
+export function deleteHistoryText(status) {
+  const accounts = status?.historyAccounts || 0;
+  const all = accounts > 1 || (accounts === 1 && !status?.historyDays);
+  return all
+    ? {
+        label: "Delete history for all accounts",
+        confirm: "Click again to delete the history of all accounts",
+        done: "The spend history of all accounts was deleted from this browser.",
+      }
+    : {
+        label: "Delete history",
+        confirm: "Click again to delete",
+        done: "Spend history deleted from this browser.",
+      };
 }

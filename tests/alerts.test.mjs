@@ -230,6 +230,132 @@ test("a new billing cycle prunes old keys and re-arms thresholds", () => {
   assert.equal(again.alerts[0].key, `spend:${NEXT_CYCLE_END}:50`);
 });
 
+// ─── Spend cap changes ──────────────────────────────────────────────────────
+
+// Feeds states through in order, carrying the fired map; returns alert titles per step.
+function replay(steps, opts = {}) {
+  let fired = opts.fired ?? null;
+  const titles = steps.map(([used, cap, extra = {}]) => {
+    const r = run(withSpend(used, cap), { ...opts, ...extra, fired });
+    fired = r.fired;
+    return r.alerts.map((a) => a.title.replace("X API: ", ""));
+  });
+  return { titles, fired };
+}
+
+const OVER = "over spend cap";
+const at = (pct) => `${pct}% of spend cap used`;
+const PACE = "on pace to hit spend cap";
+const HITS = { willHitCap: true, confidence: "ok", projectedCycleSpendUsd: 300 };
+
+test("raising the cap re-arms every alert that no longer applies", () => {
+  const { titles } = replay([
+    [51, 50], [51, 200], [51, 200], [110, 200], [165, 200], [200, 200], [205, 200], [205, 200],
+  ]);
+  assert.deepEqual(titles, [[OVER], [], [], [at(50)], [at(80)], [at(100)], [OVER], []]);
+});
+
+test("a raise keeps thresholds that spend is still above", () => {
+  const { titles, fired } = replay([[51, 50], [51, 60], [52, 60], [60, 60], [61, 60]]);
+  assert.deepEqual(titles, [[OVER], [], [], [at(100)], [OVER]]);
+  assert.deepEqual(fired[`cap:${CYCLE_END}`], { capUsd: 60, usedUsd: 61 });
+  // Barely raised, with spend above the threshold both before and after.
+  assert.deepEqual(replay([[85, 100], [85, 101], [86, 102]]).titles, [[at(80)], [], []]);
+});
+
+test("spend that passes the new cap or a threshold of it before the next refresh is raised", () => {
+  assert.deepEqual(replay([[51, 50], [210, 200], [260, 200]]).titles, [[OVER], [OVER], []]);
+  assert.deepEqual(replay([[41, 50], [170, 200], [190, 200]]).titles, [[at(80)], [at(80)], []]);
+  // Still over the new cap from before the raise: nothing new to say.
+  assert.deepEqual(replay([[60, 50], [62, 55]]).titles, [[OVER], []]);
+  // The same when the Console gives a percentage and no dollars.
+  const pct = (utilization, limitUsd) => makeState({ spend: { usedUsd: null, limitUsd, utilization } });
+  const first = run(pct(82, 50));
+  assert.deepEqual(kinds(run(pct(85, 200), { fired: first.fired })), ["spend_threshold"]);
+});
+
+test("an over-limit flag left over from the old cap does not repeat the over-cap alert", () => {
+  const first = run(withSpend(51));
+  const stale = makeState({ spend: { usedUsd: 52, limitUsd: 200, utilization: 26, overLimit: true } });
+  assert.deepEqual(run(stale, { fired: first.fired }).alerts, []);
+});
+
+test("a raise that leaves the account over the cap does not repeat the alert", () => {
+  assert.deepEqual(replay([[55, 50], [55, 52], [55, 52], [55, 100], [101, 100]]).titles, [
+    [OVER], [], [], [], [OVER],
+  ]);
+});
+
+test("the cap can be raised twice in a cycle", () => {
+  assert.deepEqual(replay([[51, 50], [51, 100], [101, 100], [101, 400], [210, 400]]).titles, [
+    [OVER], [], [OVER], [], [at(50)],
+  ]);
+});
+
+test("spend corrections without a cap change never repeat an alert", () => {
+  assert.deepEqual(replay([[40.1, 50], [39.9, 50], [40.1, 50], [50.1, 50], [49.9, 50], [50.1, 50]]).titles, [
+    [at(80)], [], [], [OVER], [], [],
+  ]);
+  // Float noise in the cap is not a raise.
+  assert.deepEqual(replay([[40, 50], [40, 50.000001], [40.1, 50.000001]]).titles, [[at(80)], [], []]);
+});
+
+test("lowering the cap raises what it newly crosses, and raising it back re-arms", () => {
+  assert.deepEqual(replay([[110, 200], [110, 120], [110, 120], [110, 200], [165, 200]]).titles, [
+    [at(50)], [at(80)], [], [], [at(80)],
+  ]);
+});
+
+test("a removed or zero cap stays quiet and is compared again once a cap returns", () => {
+  for (const none of [null, 0]) {
+    // The same cap comes back: nothing is repeated.
+    assert.deepEqual(replay([[51, 50], [55, none], [55, 50]]).titles, [[OVER], [], []]);
+    // A higher cap comes back: alerts are live again.
+    assert.deepEqual(replay([[51, 50], [55, none], [55, 200], [110, 200]]).titles, [
+      [OVER], [], [], [at(50)],
+    ]);
+  }
+});
+
+test("a raise is still noticed when spend is missing from that refresh", () => {
+  const first = run(withSpend(51));
+  const unknown = run(makeState({ spend: { usedUsd: null, limitUsd: 200, utilization: null } }), {
+    fired: first.fired,
+  });
+  assert.deepEqual(unknown.alerts, []);
+  assert.deepEqual(replay([[51, 200], [110, 200]], { fired: unknown.fired }).titles, [[], [at(50)]]);
+});
+
+test("a raise made while alerts are off, or the cycle end is missing, still re-arms", () => {
+  const off = { settings: { enabled: false } };
+  assert.deepEqual(replay([[51, 50], [51, 200, off], [110, 200]]).titles, [[OVER], [], [at(50)]]);
+
+  const first = run(withSpend(51));
+  const noCycle = run(withSpend(51, 200, { billingCycleEnd: null }), { fired: first.fired });
+  assert.deepEqual(noCycle.alerts, []);
+  assert.deepEqual(replay([[110, 200]], { fired: noCycle.fired }).titles, [[at(50)]]);
+});
+
+test("a raise re-arms the forecast alert once for the new cap", () => {
+  const hit = { forecast: HITS };
+  assert.deepEqual(replay([[20, 50, hit], [20, 50, hit], [20, 200, hit], [20, 200, hit]]).titles, [
+    [PACE], [], [PACE], [],
+  ]);
+  // Raised past the projection: quiet until the pace picks up again.
+  assert.deepEqual(replay([[20, 50, hit], [20, 500], [20, 500, hit]]).titles, [[PACE], [], [PACE]]);
+  // The over-cap alert no longer holds the forecast back after a raise.
+  assert.deepEqual(replay([[51, 50], [51, 200, hit]]).titles, [[OVER], [PACE]]);
+});
+
+test("a stalled forecast raises nothing and leaves the alert available", () => {
+  const stalled = { forecast: { ...HITS, stalled: true } };
+  const first = run(withSpend(10), stalled);
+  assert.deepEqual(first.alerts, []);
+  assert.deepEqual(first.fired, {});
+  const resumed = run(withSpend(10), { forecast: { ...HITS, stalled: false }, fired: first.fired });
+  assert.deepEqual(kinds(resumed), ["forecast_cap"]);
+});
+
 // ─── Balance ────────────────────────────────────────────────────────────────
 
 test("out of credits is critical, raised once, even on the first run", () => {
@@ -449,7 +575,7 @@ test("disabled settings raise nothing but still prune the fired map", () => {
   };
   const r = run(withSpend(52.1), { settings: { enabled: false }, fired });
   assert.deepEqual(r.alerts, []);
-  assert.deepEqual(r.fired, { [`spend:${CYCLE_END}:50`]: 2 });
+  assert.deepEqual(r.fired, { [`spend:${CYCLE_END}:50`]: 2, [`cap:${CYCLE_END}`]: { capUsd: 50, usedUsd: 52.1 } });
 });
 
 test("several conditions at once are ordered most urgent first", () => {
@@ -506,7 +632,7 @@ test("a missing clock or cycle end still yields sensible alerts", () => {
 
   // Unknown cycle keeps existing cycle keys rather than re-firing after a gap.
   const gap = run(makeState({ billingCycleEnd: null }), { fired: { [`spend:${CYCLE_END}:80`]: 1 } });
-  assert.deepEqual(gap.fired, { [`spend:${CYCLE_END}:80`]: 1 });
+  assert.deepEqual(gap.fired, { [`spend:${CYCLE_END}:80`]: 1, [`cap:${CYCLE_END}`]: { capUsd: 50, usedUsd: 10 } });
 });
 
 test("one day left is singular", () => {
@@ -697,10 +823,14 @@ test("review: a missing cycle end for one refresh does not repeat alerts", () =>
 
   // Unknown first, known later: the "0" keys move to the real cycle.
   const unknown = run(withSpend(41, 50, { billingCycleEnd: null }));
-  assert.deepEqual(Object.keys(unknown.fired).sort(), ["spend:0:50", "spend:0:80"]);
+  assert.deepEqual(Object.keys(unknown.fired).sort(), ["cap:0", "spend:0:50", "spend:0:80"]);
   const known = run(withSpend(41), { fired: unknown.fired });
   assert.deepEqual(known.alerts, []);
-  assert.deepEqual(Object.keys(known.fired).sort(), [`spend:${CYCLE_END}:50`, `spend:${CYCLE_END}:80`]);
+  assert.deepEqual(Object.keys(known.fired).sort(), [
+    `cap:${CYCLE_END}`,
+    `spend:${CYCLE_END}:50`,
+    `spend:${CYCLE_END}:80`,
+  ]);
 
   // A cycle that has already ended is not adopted.
   const stale = run(withSpend(41, 50, { billingCycleEnd: null }), {
@@ -791,7 +921,7 @@ test("review: forecast rides alongside a sub-100 threshold but not a custom 100+
     now: NOW + 12 * DAY,
   });
   assert.deepEqual(kinds(next), ["forecast_cap"]);
-  assert.deepEqual(Object.keys(next.fired), [`forecast:${NEXT_CYCLE_END}`]);
+  assert.deepEqual(Object.keys(next.fired).sort(), [`cap:${NEXT_CYCLE_END}`, `forecast:${NEXT_CYCLE_END}`]);
 });
 
 test("review: spike uses the UTC day at both edges of midnight", () => {

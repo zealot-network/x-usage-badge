@@ -54,6 +54,9 @@
       -webkit-font-smoothing: antialiased;
     }
 
+    /* .panel-head and others set display, which would beat the attribute. */
+    [hidden] { display: none !important; }
+
     main {
       max-width: 860px;
       margin: 0 auto;
@@ -219,6 +222,7 @@
     </div>
 
     <div id="content" hidden>
+      <p class="lede" id="accounts-note" hidden></p>
       <div class="stats" id="stats"></div>
 
       <section class="panel">

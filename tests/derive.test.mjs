@@ -1,6 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { deriveForecast, spendSeries, totalBalance, utcDay, webhookTarget } from "../pro/derive.js";
+import { normalizeAlertSettings } from "../pro/alerts.js";
+import {
+  MAX_SPEND_THRESHOLDS,
+  deleteHistoryText,
+  deriveForecast,
+  keptHistoryText,
+  parseThresholds,
+  spendSeries,
+  totalBalance,
+  utcDay,
+  webhookTarget,
+} from "../pro/derive.js";
 
 const NOW = Date.UTC(2026, 10, 13, 12);
 
@@ -101,4 +112,28 @@ test("webhookTarget accepts only Slack and Discord webhook URLs", () => {
   ]) {
     assert.equal(webhookTarget(bad), null, String(bad));
   }
+});
+
+test("parseThresholds reads the usual spellings and refuses what would be dropped", () => {
+  assert.deepEqual(parseThresholds("50% 80%;100, 80"), { values: [50, 80, 100], error: null });
+  assert.deepEqual(parseThresholds(""), { values: [], error: null });
+  assert.match(parseThresholds("50, x").error, /between 1 and 500/);
+  assert.match(parseThresholds("0, 50").error, /between 1 and 500/);
+  assert.match(parseThresholds("1 2 3 4 5 6 7").error, /up to 6 different thresholds, and you entered 7/);
+  // Six distinct values, and repeats once rounded, are all kept by the settings.
+  const { values } = parseThresholds("10 20 30 40 50 60 60.2");
+  assert.equal(values.length, MAX_SPEND_THRESHOLDS);
+  assert.deepEqual(normalizeAlertSettings({ spendThresholds: values }).spendThresholds, values);
+});
+
+test("kept-history wording covers other accounts", () => {
+  const at = (historyDays, historyAccounts) => ({ historyDays, historyAccounts });
+  assert.equal(keptHistoryText(null), "");
+  assert.equal(keptHistoryText(at(0, 0)), "");
+  assert.equal(keptHistoryText(at(1, 1)), "1 day of spend history from Pro is kept in this browser.");
+  assert.match(keptHistoryText(at(4, 3)), /^4 days .* current X developer account\. History is also kept for 2 X developer accounts/);
+  assert.match(keptHistoryText(at(0, 1)), /for 1 X developer account that is not signed in now/);
+  assert.equal(deleteHistoryText(at(4, 1)).label, "Delete history");
+  assert.equal(deleteHistoryText(at(4, 2)).label, "Delete history for all accounts");
+  assert.equal(deleteHistoryText(at(0, 1)).label, "Delete history for all accounts");
 });

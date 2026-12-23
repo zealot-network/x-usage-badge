@@ -2,6 +2,7 @@
 import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 
+const MIN = 60_000;
 const DAY = 86400000;
 const NOW = Date.UTC(2026, 10, 13, 12);
 const CYCLE_END = Date.UTC(2026, 10, 30);
@@ -101,7 +102,10 @@ const spend = { totalSpend: "85000", dailySpend: [{ date: "2026-11-12", value: "
 const eventUsage = {
   usage: { p1: { groups: { Post: { usage: "10", usageDataPoints: [{ timestamp: String(Date.UTC(2026, 10, 12)), value: "10" }] } } } },
 };
-const cycle = (s = state()) => runProCycle({ state: s, spend, eventUsage, now: NOW });
+const cycle = (s = state(), now = NOW) => runProCycle({ state: s, spend, eventUsage, now });
+// Where account A's data is stored.
+const HISTORY = "proHistory:acct-A";
+const FIRED = "proAlertsFired:acct-A";
 
 beforeEach(() => {
   store = {};
@@ -122,25 +126,24 @@ test("a free user's refresh records nothing, stores nothing and sends nothing", 
 
 test("history is recorded only while Pro is active, and kept after it lapses", async () => {
   store.proLicense = activeLicense();
+  store.usageState = state();
   await cycle();
-  assert.equal(store.proHistory.days["2026-11-12"].spendUsd, 4);
-  assert.equal(store.proHistory.days["2026-11-13"].balanceUsd, 3);
-  assert.equal(store.proHistoryAccount, "acct-A");
+  assert.equal(store[HISTORY].days["2026-11-12"].spendUsd, 4);
+  assert.equal(store[HISTORY].days["2026-11-13"].balanceUsd, 3);
 
   // Pro lapses (no successful check for 15 days): recording stops, data stays.
   store.proLicense = { ...activeLicense(), validatedAt: NOW - 15 * DAY };
-  const before = JSON.stringify(store.proHistory);
+  const before = JSON.stringify(store[HISTORY]);
   await runProCycle({ state: state(), spend: { totalSpend: "1", dailySpend: [{ date: "2026-11-13", value: "9000" }] }, eventUsage, now: NOW });
-  assert.equal(JSON.stringify(store.proHistory), before);
+  assert.equal(JSON.stringify(store[HISTORY]), before);
 
   // Removing the key keeps it too; the user deletes it explicitly.
   await handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW);
-  assert.ok(store.proHistory);
+  assert.ok(store[HISTORY]);
   const s1 = await handleProMessage({ type: "PRO_GET" }, NOW);
-  assert.equal(s1.historyDays, Object.keys(store.proHistory.days).length);
+  assert.equal(s1.historyDays, Object.keys(store[HISTORY].days).length);
   const s2 = await handleProMessage({ type: "PRO_DELETE_HISTORY" }, NOW);
-  assert.equal("proHistory" in store, false);
-  assert.equal("proHistoryAccount" in store, false);
+  assert.equal(HISTORY in store, false);
   assert.equal(s2.historyDays, 0);
 });
 
@@ -148,7 +151,7 @@ test("with no delivery channel, alerts are not consumed", async () => {
   store.proLicense = activeLicense();
   await cycle();
   assert.equal(notifications.length, 0);
-  assert.equal("proAlertsFired" in store, false);
+  assert.equal(Object.keys(store).some((k) => k.startsWith("proAlertsFired")), false);
 
   // The user turns notifications on: the pending alerts now arrive.
   granted.add("notifications");
@@ -173,7 +176,10 @@ test("delivered alerts are not repeated on the next refresh", async () => {
   assert.equal(notifications.length, first);
 });
 
-test("alerts no channel accepted are raised again next time", async () => {
+// The first send, then the refreshes on which each of the five retries goes out.
+const RETRY_TIMES = [0, 3, 18, 78, 318, 1038].map((minutes) => minutes * 60 * 1000);
+
+test("a webhook that is the only channel is retried within the same limits", async () => {
   store.proLicense = activeLicense();
   store.proAlertSettings = { webhookUrl: SLACK };
   granted.add("https://hooks.slack.com/*");
@@ -181,19 +187,39 @@ test("alerts no channel accepted are raised again next time", async () => {
   await cycle();
   const attempts = fetchCalls.length;
   assert.ok(attempts > 0);
-  // The 50% threshold is only marked, never raised, because 80% supersedes it.
-  // Everything that was actually sent and refused must be free to fire again.
-  const kept = Object.keys(store.proAlertsFired);
-  assert.equal(kept.includes("lowbal"), false);
-  assert.equal(kept.some((k) => k.endsWith(":80")), false);
+  const bodies = fetchCalls.map((c) => c.init.body);
 
+  // The webhook works again: each message arrives once.
   fetchStatus = 200;
-  await cycle();
+  await cycle(state(), NOW + 3 * MIN);
+  assert.deepEqual(fetchCalls.slice(attempts).map((c) => c.init.body), bodies);
+  await cycle(state(), NOW + 6 * MIN);
   assert.equal(fetchCalls.length, attempts * 2);
-  assert.ok(Object.keys(store.proAlertsFired).length > 0);
 
+  // It never works again: five retries, then nothing for the rest of the cycle.
+  delete store[FIRED];
+  fetchCalls = [];
+  fetchStatus = 404;
+  for (const at of RETRY_TIMES) await cycle(state(), NOW + at);
+  assert.equal(fetchCalls.length, attempts * 6);
+  assert.equal("proWebhookRetries" in store, false);
+});
+
+test("a notification Chrome could not show is raised again when there is no webhook", async () => {
+  store.proLicense = activeLicense();
+  granted.add("notifications");
+  const { create } = chrome.notifications;
+  chrome.notifications.create = async () => {
+    throw new Error("no notification service");
+  };
+  try {
+    await cycle();
+  } finally {
+    chrome.notifications.create = create;
+  }
+  assert.equal(notifications.length, 0);
   await cycle();
-  assert.equal(fetchCalls.length, attempts * 2);
+  assert.ok(notifications.length >= 2);
 });
 
 test("webhook posts go only to the saved Slack URL, without credentials", async () => {
@@ -243,27 +269,200 @@ test("an expired grace window stops alerts", async () => {
   assert.equal(notifications.length, 0);
 });
 
-test("switching developer account starts history and alert state afresh", async () => {
+test("each developer account keeps its own history and alert state", async () => {
   store.proLicense = activeLicense();
   granted.add("notifications");
   await cycle();
-  store.proHistory.days["2026-09-01"] = { spendUsd: 99, byEvent: {}, balanceUsd: null };
+  store[HISTORY].days["2026-09-01"] = { spendUsd: 99, byEvent: {}, balanceUsd: null };
   const firstCount = notifications.length;
+  const firedA = structuredClone(store[FIRED]);
 
-  await cycle(state({ account: { id: "acct-B", name: "Other Co" } }));
-  assert.equal(store.proHistoryAccount, "acct-B");
-  assert.equal("2026-09-01" in store.proHistory.days, false);
+  const asB = state({ account: { id: "acct-B", name: "Other Co" } });
+  await cycle(asB);
+  assert.equal("2026-09-01" in store["proHistory:acct-B"].days, false);
+  assert.equal(store[HISTORY].days["2026-09-01"].spendUsd, 99);
+  assert.deepEqual(store[FIRED], firedA);
   // Account B is in the same bad state and has not been told yet.
-  assert.ok(notifications.length > firstCount);
+  const secondCount = notifications.length;
+  assert.ok(secondCount > firstCount);
+
+  // Back to A: its old day is still there and nothing is announced again.
+  await cycle();
+  assert.equal(store[HISTORY].days["2026-09-01"].spendUsd, 99);
+  assert.equal(notifications.length, secondCount);
+
+  // The popup counts the signed-in account's days; deleting clears both.
+  store.usageState = asB;
+  let s = await handleProMessage({ type: "PRO_GET" }, NOW);
+  assert.equal(s.historyDays, Object.keys(store["proHistory:acct-B"].days).length);
+  assert.equal(s.historyAccounts, 2);
+  s = await handleProMessage({ type: "PRO_DELETE_HISTORY" }, NOW);
+  assert.equal(s.historyAccounts, 0);
+  assert.equal(Object.keys(store).some((k) => k.startsWith("proHistory")), false);
 });
 
-test("a refresh that cannot name the account keeps existing history", async () => {
+test("a refresh that cannot name the account touches no account's data", async () => {
   store.proLicense = activeLicense();
+  granted.add("notifications");
   await cycle();
-  store.proHistory.days["2026-09-01"] = { spendUsd: 99, byEvent: {}, balanceUsd: null };
-  await cycle(state({ account: { id: null, name: null } }));
-  assert.equal(store.proHistoryAccount, "acct-A");
-  assert.equal(store.proHistory.days["2026-09-01"].spendUsd, 99);
+  const before = structuredClone(store);
+  const count = notifications.length;
+  for (const id of [null, undefined, "", "  ", {}]) await cycle(state({ account: { id, name: null } }));
+  assert.deepEqual(store, before);
+  assert.equal(notifications.length, count);
+});
+
+test("an account ID that is a prototype key is stored like any other", async () => {
+  store.proLicense = activeLicense();
+  granted.add("notifications");
+  for (const id of ["__proto__", "constructor", 42]) {
+    await cycle(state({ account: { id, name: "Odd" } }));
+    assert.equal(store[`proHistory:${id}`].days["2026-11-12"].spendUsd, 4);
+    store.usageState = state({ account: { id } });
+    assert.ok((await handleProMessage({ type: "PRO_GET" }, NOW)).historyDays > 0);
+  }
+  assert.equal(Object.prototype.days, undefined);
+});
+
+// ─── Webhook copies owed after the desktop notification arrived ─────────────
+
+async function bothChannelsWebhookDown() {
+  store.proLicense = activeLicense();
+  store.proAlertSettings = { webhookUrl: SLACK };
+  granted.add("notifications");
+  granted.add("https://hooks.slack.com/*");
+  fetchStatus = 500;
+  await cycle();
+  return { shown: notifications.length, posts: fetchCalls.length };
+}
+
+test("a webhook copy that failed is sent later, without repeating the notification", async () => {
+  const { shown, posts } = await bothChannelsWebhookDown();
+  assert.ok(shown > 0);
+  assert.equal(posts, shown);
+  const bodies = fetchCalls.map((c) => c.init.body);
+
+  // Only what is in storage is used, so a restarted worker does the same.
+  store = JSON.parse(JSON.stringify(store));
+  fetchStatus = 200;
+  await cycle(state(), NOW + 3 * MIN);
+  assert.deepEqual(fetchCalls.slice(posts).map((c) => c.init.body), bodies);
+  assert.equal("proWebhookRetries" in store, false);
+  await cycle(state(), NOW + 6 * MIN);
+  assert.equal(fetchCalls.length, posts * 2);
+  assert.equal(notifications.length, shown);
+});
+
+test("a webhook that stays down is given up on after five retries, or after a day", async () => {
+  const { shown, posts } = await bothChannelsWebhookDown();
+  // Refreshes in between do not use up a retry: they are spread over the day.
+  const seen = [];
+  for (const at of RETRY_TIMES.slice(1)) {
+    await cycle(state(), NOW + at - MIN);
+    await cycle(state(), NOW + at);
+    seen.push(fetchCalls.length / posts);
+  }
+  assert.deepEqual(seen, [2, 3, 4, 5, 6]);
+  assert.equal(fetchCalls.length, posts * 6);
+  assert.equal(notifications.length, shown);
+  assert.equal("proWebhookRetries" in store, false);
+
+  store = {};
+  fetchCalls = [];
+  await bothChannelsWebhookDown();
+  const first = fetchCalls.length;
+  store.proLicense.validatedAt = NOW + DAY;
+  await cycle(state(), NOW + DAY + MIN);
+  const old = new Set(fetchCalls.slice(0, first).map((c) => c.init.body));
+  assert.equal(fetchCalls.slice(first).some((c) => old.has(c.init.body)), false);
+});
+
+test("owed webhook copies are dropped when the webhook changes, is removed, or Pro ends", async () => {
+  const other = "https://hooks.slack.com/services/T0/B0/other";
+  const endings = {
+    changed: () => handleProMessage({ type: "PRO_SAVE_SETTINGS", settings: { webhookUrl: other } }, NOW),
+    removed: () => handleProMessage({ type: "PRO_SAVE_SETTINGS", settings: { webhookUrl: "" } }, NOW),
+    "alerts off": () => handleProMessage({ type: "PRO_SAVE_SETTINGS", settings: { webhookUrl: SLACK, enabled: false } }, NOW),
+    "key removed": () => handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW),
+    "Pro lapsed": () => (store.proLicense.validatedAt = NOW - 15 * DAY),
+    "permission withdrawn": () => granted.delete("https://hooks.slack.com/*"),
+  };
+  for (const [name, end] of Object.entries(endings)) {
+    store = {};
+    fetchCalls = [];
+    const { posts } = await bothChannelsWebhookDown();
+    assert.ok(store.proWebhookRetries.length > 0, name);
+    await end();
+    fetchStatus = 200;
+    await cycle(state(), NOW + 3 * MIN);
+    assert.equal(fetchCalls.length, posts, name);
+    assert.equal("proWebhookRetries" in store, false, name);
+  }
+});
+
+test("a message waiting for its next retry survives refreshes and arrives after an outage of hours", async () => {
+  const { shown, posts } = await bothChannelsWebhookDown();
+  await cycle(state(), NOW + 3 * MIN);
+  await cycle(state(), NOW + 18 * MIN);
+  const before = fetchCalls.length;
+  assert.equal(before, posts * 3);
+  fetchStatus = 200;
+  await cycle(state(), NOW + 30 * MIN);
+  assert.equal(fetchCalls.length, before);
+  assert.equal(store.proWebhookRetries.length, posts);
+  await cycle(state(), NOW + 120 * MIN);
+  assert.equal(fetchCalls.length, before + posts);
+  assert.equal("proWebhookRetries" in store, false);
+  assert.equal(notifications.length, shown);
+});
+
+test("a webhook changed while its alert was being sent leaves nothing owed", async () => {
+  store.proLicense = activeLicense();
+  store.proAlertSettings = { webhookUrl: SLACK };
+  granted.add("notifications");
+  granted.add("https://hooks.slack.com/*");
+  fetchStatus = 500;
+  const answer = globalThis.fetch;
+  globalThis.fetch = (...args) => {
+    store.proAlertSettings = { webhookUrl: "" };
+    return answer(...args);
+  };
+  try {
+    await cycle();
+  } finally {
+    globalThis.fetch = answer;
+  }
+  assert.ok(fetchCalls.length > 0);
+  assert.equal("proWebhookRetries" in store, false);
+});
+
+test("an owed copy about the old cap is not sent after a raise", async () => {
+  const at = (usedUsd, limitUsd) =>
+    state({ spend: { usedUsd, limitUsd, remainingUsd: limitUsd - usedUsd, utilization: (usedUsd / limitUsd) * 100, overLimit: false } });
+  store.proLicense = activeLicense();
+  store.proAlertSettings = { webhookUrl: SLACK };
+  granted.add("https://hooks.slack.com/*");
+  fetchStatus = 500;
+  await cycle(at(55, 100));
+  const posts = fetchCalls.length;
+  assert.ok(fetchCalls.some((c) => /50% of spend cap used/.test(c.init.body)));
+
+  // Spend passes 80% of the new cap at once, which marks 50% again without
+  // sending it. The owed 50% message still quotes the old cap.
+  fetchStatus = 200;
+  await cycle(at(340, 400), NOW + 3 * MIN);
+  const bodies = fetchCalls.slice(posts).map((c) => c.init.body);
+  assert.equal(bodies.some((b) => /of \$100\.00/.test(b)), false);
+  assert.equal(bodies.some((b) => /80% of spend cap used/.test(b) && /of \$400\.00/.test(b)), true);
+});
+
+test("an owed copy is not sent once its condition has cleared", async () => {
+  const { posts } = await bothChannelsWebhookDown();
+  fetchStatus = 200;
+  await cycle(state({ credits: { balanceUsd: 500, freeBalanceUsd: 0, freeExpiresAt: null } }), NOW + 3 * MIN);
+  const resent = fetchCalls.slice(posts).map((c) => c.init.body);
+  assert.equal(resent.some((b) => /low credit balance/.test(b)), false);
+  assert.equal(resent.some((b) => /80%/.test(b)), true);
 });
 
 test("PRO_GET reports status without exposing the key", async () => {
@@ -321,11 +520,12 @@ test("an unconfigured build never contacts Polar and stores nothing", async () =
 
 test("removing the key clears the license and alert state", async () => {
   store.proLicense = activeLicense();
-  store.proAlertsFired = { lowbal: NOW };
+  store[FIRED] = { lowbal: NOW };
+  store["proAlertsFired:acct-B"] = { lowbal: NOW };
   const s = await handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW);
   assert.equal(s.active, false);
   assert.equal("proLicense" in store, false);
-  assert.equal("proAlertsFired" in store, false);
+  assert.equal(Object.keys(store).some((k) => k.startsWith("proAlertsFired")), false);
 });
 
 test("non-Pro messages are left for the rest of the worker", () => {
@@ -560,6 +760,35 @@ test("switching to a new key stores it before releasing the old seat", async () 
   assert.equal(storedAtRelease, "KEY-2");
 });
 
+test("switching keys says when the old seat was not freed, and keeps any wait Polar asked for", async () => {
+  const paused = { validatedAt: NOW - 15 * DAY };
+  const rejected = { status: "invalid", invalidSince: NOW - DAY };
+  for (const old of [paused, rejected]) {
+    store = { proLicense: { ...activeLicense(), ...old, activationId: "act-1" } };
+    polar = async (url) => (url.endsWith("/deactivate") ? { status: 503, json: {} } : grantedAnswer());
+    const r = await handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-2" }, NOW);
+    assert.equal(r.ok, true);
+    assert.match(r.message, /^Pro unlocked\. .*previous key was not freed\. You can free it on your Polar purchases page\.$/);
+    assert.equal(store.proLicense.key, "KEY-2");
+    assert.equal(store.proLicense.retryAfterUntil, null);
+  }
+
+  // Freed, or no seat to free: the message says nothing about seats.
+  for (const activationId of ["act-1", null]) {
+    store = { proLicense: { ...activeLicense(), activationId } };
+    polar = async (url) => (url.endsWith("/deactivate") ? { status: 204 } : grantedAnswer());
+    assert.equal((await handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-2" }, NOW)).message, "Pro unlocked. Thank you.");
+  }
+
+  store = { proLicense: { ...activeLicense(), activationId: "act-1" } };
+  polar = async (url) =>
+    url.endsWith("/deactivate") ? { status: 429, json: {}, headers: { "retry-after": "3600" } } : grantedAnswer();
+  const r = await handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-2" }, NOW);
+  assert.equal(r.status.active, true);
+  assert.equal(store.proLicense.key, "KEY-2");
+  assert.equal(store.proLicense.retryAfterUntil, NOW + 3_600_000);
+});
+
 test("an expired key is not reported as unlocked", async () => {
   polar = async () => grantedAnswer({ expires_at: "2026-11-01T00:00:00Z" });
   const r = await handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-OLD" }, NOW);
@@ -588,4 +817,82 @@ test("while paused, the alarm retries about every 30 minutes, not every 3", asyn
   polar = async () => ({ status: 503, json: {} });
   for (let t = NOW; t < NOW + 60 * 60000; t += 3 * 60000) await maybeRecheckLicense(t);
   assert.equal(fetchCalls.length, 2); // at NOW and NOW + 30 min
+});
+
+test("removing a key says when its seat could not be freed, and still removes it", async () => {
+  const cases = [
+    [async () => ({ status: 204 }), false],
+    [async () => NOT_FOUND, false], // Polar no longer has this activation
+    [async () => ({ status: 500, json: {} }), true],
+    [async () => ({ status: 429, json: {} }), true],
+    [async () => { throw new TypeError("offline"); }, true],
+  ];
+  for (const [answer, seatNotFreed] of cases) {
+    store.proLicense = { ...activeLicense(), activationId: "act-9" };
+    polar = answer;
+    const r = await handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW);
+    assert.equal(r.seatNotFreed, seatNotFreed);
+    assert.equal("proLicense" in store, false);
+  }
+  // A key without an activation holds no seat.
+  store.proLicense = activeLicense();
+  assert.equal((await handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW)).seatNotFreed, false);
+});
+
+test("removing the key deletes the webhook URL and keeps the other alert settings", async () => {
+  store.proLicense = activeLicense();
+  await handleProMessage({ type: "PRO_SAVE_SETTINGS", settings: { webhookUrl: SLACK, spendThresholds: [70] } }, NOW);
+  const r = await handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW);
+  assert.equal(JSON.stringify(store).includes("hooks.slack.com"), false);
+  assert.equal(r.settings.webhookUrl, "");
+  assert.deepEqual(store.proAlertSettings.spendThresholds, [70]);
+});
+
+test("Activate waits while Polar's Retry-After runs, with or without a stored key", async () => {
+  const busy = async () => ({ status: 429, json: {}, headers: { "retry-after": "3600" } });
+  const good = async () => grantedAnswer();
+  const tryKey = (key, now) => handleProMessage({ type: "PRO_ACTIVATE", key }, now);
+
+  // No key stored yet.
+  polar = busy;
+  await tryKey("KEY-NEW", NOW);
+  assert.equal("proLicense" in store, false);
+  polar = good;
+  let r = await tryKey("KEY-NEW", NOW + 60_000);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /wait/);
+  assert.equal(fetchCalls.length, 1);
+  r = await tryKey("KEY-NEW", NOW + 3_600_000);
+  assert.equal(r.ok, true);
+  assert.equal(fetchCalls.length, 2);
+  assert.equal("proPolarWaitUntil" in store, false);
+
+  // With a key stored, the wait is kept on it and binds the other checks too.
+  store = { proLicense: { ...activeLicense(), checkedAt: NOW - 2 * DAY } };
+  fetchCalls = [];
+  polar = busy;
+  await tryKey("KEY-2", NOW);
+  assert.equal(store.proLicense.key, "KEY-1");
+  assert.equal(store.proLicense.status, "active");
+  await maybeRecheckLicense(NOW + 60_000);
+  assert.equal((await tryKey("KEY-1", NOW + 60_000)).reason, "wait");
+  assert.equal(fetchCalls.length, 1);
+
+  // Removing that key does not shorten the wait.
+  await handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW + 60_000);
+  assert.equal((await tryKey("KEY-1", NOW + 120_000)).reason, "wait");
+  assert.equal(fetchCalls.length, 1);
+});
+
+test("a wait Polar asks for while a seat is freed holds back the next Activate", async () => {
+  store.proLicense = { ...activeLicense(), activationId: "act-9" };
+  polar = async () => ({ status: 429, json: {}, headers: { "retry-after": "3600" } });
+  const removed = await handleProMessage({ type: "PRO_REMOVE_LICENSE" }, NOW);
+  assert.equal(removed.seatNotFreed, true);
+  assert.equal(store.proPolarWaitUntil, NOW + 3_600_000);
+
+  polar = async () => grantedAnswer();
+  assert.equal((await handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-2" }, NOW + 1000)).reason, "wait");
+  assert.equal(fetchCalls.length, 1);
+  assert.equal((await handleProMessage({ type: "PRO_ACTIVATE", key: "KEY-2" }, NOW + 3_600_000)).ok, true);
 });

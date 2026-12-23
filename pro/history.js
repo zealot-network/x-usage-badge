@@ -309,6 +309,30 @@ export function historyRows(history, bounds) {
 }
 
 /**
+ * One row for every calendar day of the trailing window ending on `today`,
+ * ascending. A day with no entry has spendUsd null, so a chart shows the gap
+ * instead of closing it with older days.
+ * @param {History|null|undefined} history
+ * @param {{ today?: string, days?: number }} [options]  days defaults to 30
+ * @returns {HistoryRow[]}
+ */
+export function calendarRows(history, options) {
+  const { today, days = DEFAULT_SUMMARY_DAYS } = opts(options);
+  const n = numOrNull(days);
+  if (!isDate(today) || n == null || n < 1) return [];
+  const from = addDays(today, -(Math.floor(n) - 1));
+  if (from == null) return [];
+  const byDate = new Map(historyRows(history, { from, to: today }).map((r) => [r.date, r]));
+  const rows = [];
+  for (let date = from; date != null && date <= today; date = addDays(date, 1)) {
+    rows.push(
+      byDate.get(date) ?? { date, spendUsd: null, posts: 0, users: 0, totalEvents: 0, balanceUsd: null, byEvent: {} }
+    );
+  }
+  return rows;
+}
+
+/**
  * Totals over the trailing window of `days` calendar days ending on `today`.
  * @param {History|null|undefined} history
  * @param {{ today?: string, days?: number }} [options]  days defaults to 30;

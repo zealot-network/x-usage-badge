@@ -3,7 +3,15 @@
 // file that touches chrome.*; the logic it calls lives in the pure modules.
 
 import { buildWebhookRequest, evaluateAlerts, normalizeAlertSettings } from "./alerts.js";
-import { STORAGE_KEYS as K, isProConfigured, proConfig } from "./config.js";
+import {
+  STORAGE_KEYS as K,
+  alertsFiredKey,
+  historyKey,
+  isAlertsFiredKey,
+  isHistoryKey,
+  isProConfigured,
+  proConfig,
+} from "./config.js";
 import { deriveForecast, spendSeries, totalBalance, utcDay, webhookTarget } from "./derive.js";
 import { buildSnapshot, mergeHistory } from "./history.js";
 import {
@@ -18,6 +26,12 @@ import {
 
 const NOTIFICATION_PREFIX = "xut:";
 const WEBHOOK_TIMEOUT_MS = 6_000;
+// How long to wait before each retry of a webhook message that failed: the
+// first goes out on the next refresh, the rest are spread out so an outage of a
+// few hours does not lose the alert. None is sent once the alert is a day old.
+const WEBHOOK_RETRY_WAITS_MS = [0, 15, 60, 4 * 60, 12 * 60].map((minutes) => minutes * 60 * 1000);
+const WEBHOOK_MAX_RETRIES = WEBHOOK_RETRY_WAITS_MS.length;
+const WEBHOOK_RETRY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 // Activation, removal and the daily re-check each read the stored license,
 // talk to Polar and write it back. Running them one at a time means none can
@@ -77,17 +91,18 @@ async function notify(alert) {
   }
 }
 
+/** @returns {Promise<"sent"|"failed"|"off">} "off": there is no webhook to send to. */
 async function sendWebhook(url, alert, accountName) {
-  if (!url || !(await hasWebhookPermission(url))) return false;
+  if (!url || !(await hasWebhookPermission(url))) return "off";
   const req = buildWebhookRequest(url, alert, { accountName });
-  if (!req) return false;
+  if (!req) return "off";
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), WEBHOOK_TIMEOUT_MS);
   try {
     const resp = await fetch(req.url, { ...req.init, signal: ctrl.signal });
-    return resp.ok;
+    return resp.ok ? "sent" : "failed";
   } catch {
-    return false;
+    return "failed";
   } finally {
     clearTimeout(timer);
   }
@@ -95,24 +110,51 @@ async function sendWebhook(url, alert, accountName) {
 
 /**
  * Sends each alert to every available channel.
- * @returns {Promise<{ notified: number, webhooked: number, undelivered: string[] }>}
- *   undelivered lists the keys of alerts that no channel accepted.
+ * @returns {Promise<{ notified: number, webhooked: number, undelivered: string[], webhookFailed: object[] }>}
+ *   webhookFailed lists the alerts the webhook did not accept, whether or not
+ *   they were shown on the desktop; undelivered the keys of alerts that were
+ *   not shown and had no webhook to go to.
  */
 async function deliver(alerts, settings, accountName) {
   const results = await Promise.all(
     alerts.map(async (alert) => {
-      const [notified, webhooked] = await Promise.all([
+      const [notified, webhook] = await Promise.all([
         notify(alert),
         sendWebhook(settings.webhookUrl, alert, accountName),
       ]);
-      return { key: alert.key, notified, webhooked };
+      return { alert, notified, webhook };
     })
   );
   return {
     notified: results.filter((r) => r.notified).length,
-    webhooked: results.filter((r) => r.webhooked).length,
-    undelivered: results.filter((r) => !r.notified && !r.webhooked).map((r) => r.key),
+    webhooked: results.filter((r) => r.webhook === "sent").length,
+    undelivered: results.filter((r) => !r.notified && r.webhook === "off").map((r) => r.alert.key),
+    webhookFailed: results.filter((r) => r.webhook === "failed").map((r) => r.alert),
   };
+}
+
+// Webhook messages still owed, kept in storage so they outlive the service
+// worker: { url, accountId, accountName, alert, at, retries, nextAt }.
+
+async function saveRetries(list) {
+  if (list.length) await chrome.storage.local.set({ [K.webhookRetries]: list });
+  else await chrome.storage.local.remove(K.webhookRetries);
+}
+
+/** The owed messages that are still worth sending, now or later. */
+function liveRetries(raw, { settings, accountId, fired, now }) {
+  return (Array.isArray(raw) ? raw : []).filter(
+    (r) =>
+      r?.alert &&
+      settings.enabled &&
+      r.url === settings.webhookUrl &&
+      r.retries < WEBHOOK_MAX_RETRIES &&
+      now - r.at < WEBHOOK_RETRY_MAX_AGE_MS &&
+      // Re-armed since: the balance recovered, the cap was raised or the cycle
+      // ended, so the message is no longer true. The time is compared too, as
+      // the same key may have been marked again.
+      (r.accountId !== accountId || fired[r.alert.key] === r.at)
+  );
 }
 
 // ─── Per-refresh work ───────────────────────────────────────────────────────
@@ -128,57 +170,90 @@ async function deliver(alerts, settings, accountName) {
  */
 export async function runProCycle({ state, spend, eventUsage, now }) {
   const today = utcDay(now);
-  const stored = await chrome.storage.local.get([
-    K.history,
-    K.historyAccount,
-    K.license,
-    K.alertSettings,
-    K.alertsFired,
-  ]);
-  if (!isProActive(stored[K.license], now, { graceMs: proConfig().graceMs })) return;
-
-  // History and alert bookkeeping belong to one developer account. If the
-  // user signs in to the Console as a different one, start both afresh rather
-  // than blend two accounts' spend into one chart.
-  const accountId = state?.account?.id || null;
-  const switched = accountId != null && stored[K.historyAccount] != null && stored[K.historyAccount] !== accountId;
-  const priorHistory = switched ? null : stored[K.history];
-  const priorFired = switched ? null : stored[K.alertsFired];
+  // History and alert bookkeeping belong to one developer account, so each
+  // account has its own entries and signing in as another leaves them alone.
+  const accountId = state?.account?.id ?? null;
+  const historyEntry = historyKey(accountId);
+  const firedEntry = alertsFiredKey(accountId);
+  const stored = await chrome.storage.local.get(
+    [historyEntry, firedEntry, K.license, K.alertSettings, K.webhookRetries].filter(Boolean)
+  );
+  const graceMs = proConfig().graceMs;
+  if (!isProActive(stored[K.license], now, { graceMs })) {
+    // Pro ended: a webhook message still owed is not sent later either.
+    if (K.webhookRetries in stored) await saveRetries([]);
+    return;
+  }
+  // Without an account ID there is no telling whose figures these are.
+  if (!historyEntry) return;
 
   const snapshot = buildSnapshot({ spend, eventUsage, balanceUsd: totalBalance(state), today });
-  const history = mergeHistory(priorHistory, snapshot);
-  const writes = { [K.history]: history };
-  if (accountId != null) writes[K.historyAccount] = accountId;
-  if (switched) writes[K.alertsFired] = {};
-  await chrome.storage.local.set(writes);
+  const history = mergeHistory(stored[historyEntry], snapshot);
+  await chrome.storage.local.set({ [historyEntry]: history });
 
   const settings = normalizeAlertSettings(stored[K.alertSettings]);
   // With nowhere to send them, alerts are not evaluated at all: otherwise they
   // would be marked as raised and never arrive once the user turns a channel on.
-  const hasChannel = (await hasNotificationPermission()) || (await hasWebhookPermission(settings.webhookUrl));
-  if (settings.enabled && !hasChannel) return;
+  const webhookOn = await hasWebhookPermission(settings.webhookUrl);
+  const hasChannel = (await hasNotificationPermission()) || webhookOn;
+  if (settings.enabled && !hasChannel) {
+    if (K.webhookRetries in stored) await saveRetries([]);
+    return;
+  }
 
   const { alerts, fired } = evaluateAlerts({
     prev: null,
     next: { ...state, dailySpend: spendSeries(history, today) },
     forecast: deriveForecast(state, history, now),
     settings,
-    fired: priorFired,
+    fired: stored[firedEntry],
     now,
   });
+  const raised = new Set(alerts.map((a) => a.key));
+  const live = webhookOn
+    ? liveRetries(stored[K.webhookRetries], { settings, accountId, fired, now })
+        // An alert raised afresh replaces its older copy.
+        .filter((r) => r.accountId !== accountId || !raised.has(r.alert.key))
+    : [];
+  const waiting = live.filter((r) => now < r.nextAt);
+  const owed = live
+    .filter((r) => !(now < r.nextAt))
+    .map((r) => ({ ...r, retries: r.retries + 1, nextAt: now + (WEBHOOK_RETRY_WAITS_MS[r.retries + 1] ?? 0) }));
   // Persist before delivering: a worker killed mid-delivery must not repeat
-  // the same alerts on the next refresh.
-  await chrome.storage.local.set({ [K.alertsFired]: fired });
-  if (!alerts.length) return;
+  // the same alerts on the next refresh, nor retry without limit.
+  await chrome.storage.local.set({ [firedEntry]: fired });
+  if (live.length || K.webhookRetries in stored) await saveRetries([...waiting, ...owed]);
+  if (!alerts.length && !owed.length) return;
 
-  const { undelivered } = await deliver(alerts, settings, state?.account?.name || null);
+  const accountName = state?.account?.name || null;
+  const [{ undelivered, webhookFailed }, resent] = await Promise.all([
+    deliver(alerts, settings, accountName),
+    Promise.all(owed.map((r) => sendWebhook(r.url, r.alert, r.accountName))),
+  ]);
+
+  // Sending takes seconds. If the key was removed meanwhile, its cleanup must
+  // not be undone here.
+  const after = await chrome.storage.local.get([K.license, K.alertSettings]);
+  if (!isProActive(after[K.license], now, { graceMs })) return;
+
   if (undelivered.length) {
-    // Nothing accepted these (for example the webhook was down), so let the
-    // next refresh raise them again.
+    // These reached nobody and no webhook message is owed for them (for example
+    // Chrome could not show the notification), so the next refresh raises them again.
     const retry = { ...fired };
     for (const key of undelivered) delete retry[key];
-    await chrome.storage.local.set({ [K.alertsFired]: retry });
+    await chrome.storage.local.set({ [firedEntry]: retry });
   }
+
+  // Not accepted by the webhook: only that message is owed, within the retry
+  // limits, so a webhook that no longer exists is not called for ever. Dropped
+  // if the user changed or removed the webhook meanwhile.
+  const current = normalizeAlertSettings(after[K.alertSettings]);
+  const stillOwed = [
+    ...waiting,
+    ...owed.filter((r, i) => resent[i] === "failed" && r.retries < WEBHOOK_MAX_RETRIES),
+    ...webhookFailed.map((alert) => ({ url: settings.webhookUrl, accountId, accountName, alert, at: now, retries: 0, nextAt: now })),
+  ].filter((r) => current.enabled && r.url === current.webhookUrl);
+  if (live.length || stillOwed.length) await saveRetries(stillOwed);
 }
 
 const cadence = () => {
@@ -206,6 +281,8 @@ async function recheck(license, now) {
   return result;
 }
 
+const POLAR_WAIT_MESSAGE = "Polar asked for a short wait. Try again in a few minutes.";
+
 // The popup's "Check again": at most one request a minute however often it is
 // pressed (the limit is the stored checkedAt, so it survives the service
 // worker restarting), never while Polar's Retry-After runs, and never a second
@@ -215,7 +292,7 @@ function recheckNow(now) {
     const license = await readLicense();
     if (!license.key || !isProConfigured()) return { ok: false, message: "No key to check.", status: await proStatus(now) };
     if (license.retryAfterUntil != null && now < license.retryAfterUntil) {
-      return { ok: false, message: "Polar asked for a short wait. Try again in a few minutes.", status: await proStatus(now) };
+      return { ok: false, message: POLAR_WAIT_MESSAGE, status: await proStatus(now) };
     }
     const last = license.checkedAt;
     if (last != null && now >= last && now - last < proConfig().manualRecheckMs) {
@@ -230,10 +307,15 @@ function recheckNow(now) {
 // ─── Popup messages ─────────────────────────────────────────────────────────
 
 async function proStatus(now) {
-  const stored = await chrome.storage.local.get([K.license, K.alertSettings, K.history]);
+  // Everything, because each account's history has a key of its own.
+  const stored = await chrome.storage.local.get(null);
   const license = normalizeLicense(stored[K.license]);
   const settings = normalizeAlertSettings(stored[K.alertSettings]);
-  const days = stored[K.history]?.days;
+  const dayCount = (key) => {
+    const days = stored[key]?.days;
+    return days && typeof days === "object" ? Object.keys(days).length : 0;
+  };
+  const currentHistory = historyKey(stored.usageState?.account?.id);
   return {
     configured: isProConfigured(),
     active: isProActive(license, now, { graceMs: proConfig().graceMs }),
@@ -241,7 +323,10 @@ async function proStatus(now) {
     licenseState: licenseState(license, now, { graceMs: proConfig().graceMs }),
     licenseExpiresAt: license.expiresAt,
     licenseDisplay: license.displayKey,
-    historyDays: days && typeof days === "object" ? Object.keys(days).length : 0,
+    // Days kept for the account the Console is signed in to, and how many
+    // accounts have any history kept.
+    historyDays: currentHistory ? dayCount(currentHistory) : 0,
+    historyAccounts: Object.keys(stored).filter((key) => isHistoryKey(key) && dayCount(key) > 0).length,
     checkoutUrl: proConfig().checkoutUrl,
     portalUrl: proConfig().portalUrl,
     price: proConfig().priceLabel,
@@ -251,45 +336,80 @@ async function proStatus(now) {
   };
 }
 
+// Removes the stored keys that match, whichever accounts they belong to.
+async function removeMatching(matches, extra = []) {
+  const keys = Object.keys(await chrome.storage.local.get(null)).filter(matches);
+  await chrome.storage.local.remove([...keys, ...extra]);
+}
+
 const VERDICTS = new Set(["invalid", "wrong_product", "expired"]);
 
 function activate(key, now) {
   return serializeLicenseOp(async () => {
     const current = await readLicense();
+    const waitUntil = current.retryAfterUntil ?? (await chrome.storage.local.get(K.polarWaitUntil))[K.polarWaitUntil];
+    if (isProConfigured() && waitUntil != null && now < waitUntil) {
+      return { ok: false, reason: "wait", message: POLAR_WAIT_MESSAGE, status: await proStatus(now) };
+    }
     const result = await checkLicense(key, { ...polar(), now, previous: current });
+    let seatNotFreed = false;
     if (result.ok) {
       // Store the new license first: if releasing the old seat hangs or the
       // worker is stopped, the new key's seat is still recorded here.
       await chrome.storage.local.set({ [K.license]: result.license });
+      await chrome.storage.local.remove(K.polarWaitUntil);
       // Start alerts from a clean slate for a newly unlocked install.
-      if (current.status !== "active") await chrome.storage.local.remove(K.alertsFired);
+      if (current.status !== "active") await removeMatching(isAlertsFiredKey, [K.webhookRetries]);
       // Switching to a different key: give the old key's seat back.
-      if (current.key && current.key !== result.license.key) await releaseActivation(current, polar());
+      if (current.activationId && current.key !== result.license.key) {
+        const { released, retryAfterUntil } = await releaseActivation(current, { ...polar(), now });
+        seatNotFreed = !released;
+        if (retryAfterUntil != null) {
+          await chrome.storage.local.set({ [K.license]: { ...result.license, retryAfterUntil } });
+        }
+      }
     } else if (result.license && VERDICTS.has(result.reason) && result.license.key === current.key) {
       // Only a rejection of the key already stored is recorded (a real lapse).
       // A mistyped or over-limit key leaves storage exactly as it was.
       await chrome.storage.local.set({ [K.license]: applyRecheck(current, result, now) });
+    } else if (result.retryAfterUntil != null) {
+      // Kept with the stored key, where the background checks see it too.
+      await chrome.storage.local.set(
+        current.key
+          ? { [K.license]: { ...current, retryAfterUntil: result.retryAfterUntil } }
+          : { [K.polarWaitUntil]: result.retryAfterUntil }
+      );
     }
     const status = await proStatus(now);
     // "Unlocked" only if Pro really is on now.
     const ok = result.ok && status.active;
-    const message = ok || !result.ok ? result.message : "That key is not active right now.";
+    let message = ok || !result.ok ? result.message : "That key is not active right now.";
+    if (seatNotFreed) message += " The seat of your previous key was not freed. You can free it on your Polar purchases page.";
     return { ok, reason: ok ? result.reason : result.ok ? "inactive" : result.reason, message, status };
   });
 }
 
+// Removes the key and what only Pro uses: alert state and the webhook URL,
+// which would let anyone who has it post to the user's channel. The other alert
+// settings and the spend history stay.
 function removeLicense(now) {
   return serializeLicenseOp(async () => {
-    await releaseActivation(await readLicense(), polar());
-    await chrome.storage.local.remove([K.license, K.alertsFired]);
-    return proStatus(now);
+    const license = await readLicense();
+    const { released, retryAfterUntil } = await releaseActivation(license, { ...polar(), now });
+    await removeMatching(isAlertsFiredKey, [K.license, K.webhookRetries]);
+    const { [K.alertSettings]: settings } = await chrome.storage.local.get(K.alertSettings);
+    if (settings?.webhookUrl) await chrome.storage.local.set({ [K.alertSettings]: { ...settings, webhookUrl: "" } });
+    // A wait Polar asked for, earlier or just now, outlives the key.
+    const waitUntil = Math.max(license.retryAfterUntil ?? 0, retryAfterUntil ?? 0);
+    if (now < waitUntil) await chrome.storage.local.set({ [K.polarWaitUntil]: waitUntil });
+    return { ...(await proStatus(now)), seatNotFreed: Boolean(license.activationId) && !released };
   });
 }
 
-// Deletes the recorded spend history. Allowed whatever the Pro state, so a
-// user whose Pro lapsed can still clear what was kept.
+// Deletes the recorded spend history of every account. Allowed whatever the Pro
+// state, so a user whose Pro lapsed can still clear what was kept.
 async function deleteHistory(now) {
-  await chrome.storage.local.remove([K.history, K.historyAccount]);
+  await removeMatching(isHistoryKey);
   return proStatus(now);
 }
 
@@ -298,7 +418,10 @@ async function saveSettings(raw, now) {
   // Only Slack and Discord webhooks are supported; drop anything else here so
   // a stored URL can never point somewhere the manifest does not cover.
   if (settings.webhookUrl && !webhookTarget(settings.webhookUrl)) settings.webhookUrl = "";
+  const { [K.alertSettings]: before } = await chrome.storage.local.get(K.alertSettings);
   await chrome.storage.local.set({ [K.alertSettings]: settings });
+  // Copies owed to the old webhook must not go out later.
+  if (!settings.enabled || settings.webhookUrl !== normalizeAlertSettings(before).webhookUrl) await saveRetries([]);
   return { ok: true, status: await proStatus(now) };
 }
 

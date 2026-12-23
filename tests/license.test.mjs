@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   ACTIVATION_LABEL,
+  LICENSE_ACTIVATE_TIMEOUT_MS,
   applyRecheck,
   checkLicense,
   emptyLicense,
@@ -379,18 +380,22 @@ test("releaseActivation posts the activation to deactivate and tolerates failure
   const lic = { ...emptyLicense(), key: "KEY-13", status: "active", activationId: "act-13", validatedAt: NOW };
 
   const ok = fakeFetch([{ status: 204 }]);
-  assert.equal(await releaseActivation(lic, { ...cfg, fetchImpl: ok.impl }), true);
+  assert.deepEqual(await releaseActivation(lic, { ...cfg, fetchImpl: ok.impl }), { released: true, retryAfterUntil: null });
   assert.equal(ok.calls[0].url, `${BASE}/v1/customer-portal/license-keys/deactivate`);
   assert.deepEqual(ok.calls[0].body, { key: "KEY-13", organization_id: ORG, activation_id: "act-13" });
   assert.equal(ok.calls[0].init.credentials, "omit");
 
   const down = fakeFetch([{ throws: true }]);
-  assert.equal(await releaseActivation(lic, { ...cfg, fetchImpl: down.impl }), false);
+  assert.deepEqual(await releaseActivation(lic, { ...cfg, fetchImpl: down.impl }), { released: false, retryAfterUntil: null });
+
+  // A wait Polar asks for is passed back.
+  const busy = fakeFetch([{ status: 429, json: {}, headers: { "Retry-After": "60" } }]);
+  assert.deepEqual(await releaseActivation(lic, { ...cfg, now: NOW, fetchImpl: busy.impl }), { released: false, retryAfterUntil: NOW + 60_000 });
 
   const none = fakeFetch([]);
-  assert.equal(await releaseActivation({ ...lic, activationId: null }, { ...cfg, fetchImpl: none.impl }), false);
-  assert.equal(await releaseActivation(null, { ...cfg, fetchImpl: none.impl }), false);
-  assert.equal(await releaseActivation(lic, { ...cfg, organizationId: "", fetchImpl: none.impl }), false);
+  assert.deepEqual(await releaseActivation({ ...lic, activationId: null }, { ...cfg, fetchImpl: none.impl }), { released: false, retryAfterUntil: null });
+  assert.deepEqual(await releaseActivation(null, { ...cfg, fetchImpl: none.impl }), { released: false, retryAfterUntil: null });
+  assert.deepEqual(await releaseActivation(lic, { ...cfg, organizationId: "", fetchImpl: none.impl }), { released: false, retryAfterUntil: null });
   assert.equal(none.calls.length, 0);
 });
 
@@ -493,7 +498,7 @@ test("a request that never answers times out as could-not-check", async () => {
   assert.ok(Date.now() - started < 2000);
   const rel = fakeFetch([{ hang: true }]);
   const lic = { ...emptyLicense(), key: "KEY-32", status: "active", activationId: "act-32", validatedAt: NOW };
-  assert.equal(await releaseActivation(lic, { fetchImpl: rel.impl, apiBase: BASE, organizationId: ORG, timeoutMs: 30 }), false);
+  assert.equal((await releaseActivation(lic, { fetchImpl: rel.impl, apiBase: BASE, organizationId: ORG, timeoutMs: 30 })).released, false);
 });
 
 test("the bundle benefit unlocks Pro, whatever its letter case", async () => {
@@ -613,4 +618,38 @@ test("over the 30 days after a refund, a key holding an activation costs one req
     }
   }
   assert.equal(checks, 29);
+});
+
+test("an activate request with no usable answer says a seat may have been used", async () => {
+  assert.equal(LICENSE_ACTIVATE_TIMEOUT_MS, 30_000);
+  const limited = { status: 200, json: { benefit_id: BENEFIT, status: "granted", limit_activations: 5 } };
+  const extra = { timeoutMs: 1000, activateTimeoutMs: 30 };
+  for (const lost of [{ throws: true }, { hang: true }, { status: 200 }, { status: 504 }]) {
+    const f = fakeFetch([limited, lost]);
+    const r = await checkLicense("KEY-40", opts(f, extra));
+    assert.equal(r.reason, "network");
+    assert.equal(r.license, undefined);
+    assert.equal(r.seatMayBeUsed, true);
+    assert.match(r.message, /may have used one of your key's seats.*Polar purchases page/);
+    assert.equal(f.calls[1].body.label, "X API Usage Tracker (Chrome)");
+  }
+  // Failing at validate, or being refused by Polar, uses no seat.
+  for (const answers of [[{ throws: true }], [{ hang: true }], [limited, { status: 429, json: {} }]]) {
+    const r = await checkLicense("KEY-40", opts(fakeFetch(answers), { timeoutMs: 30 }));
+    assert.equal(r.reason, "network");
+    assert.equal(r.seatMayBeUsed, undefined);
+    assert.equal(/seat/.test(r.message), false);
+  }
+});
+
+test("the activate request is given longer than the others", async () => {
+  const f = fakeFetch([{ status: 200, json: { benefit_id: BENEFIT, status: "granted", limit_activations: 5 } }]);
+  const slow = async (url, init) => {
+    if (url.endsWith("/validate")) return f.impl(url, init);
+    await new Promise((r) => setTimeout(r, 60));
+    return { status: 200, json: async () => ({ id: "act-41" }) };
+  };
+  const r = await checkLicense("KEY-41", opts({ impl: slow }, { timeoutMs: 20, activateTimeoutMs: 1000 }));
+  assert.equal(r.ok, true);
+  assert.equal(r.license.activationId, "act-41");
 });

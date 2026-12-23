@@ -32,6 +32,7 @@
  * @property {?(string|number)} [capHitDate]   "YYYY-MM-DD" or epoch ms.
  * @property {?number} [projectedCycleSpendUsd]
  * @property {string} [confidence]             Only "ok" raises an alert.
+ * @property {boolean} [stalled]               Spend has stopped; no alert is raised.
  */
 
 /**
@@ -43,13 +44,26 @@
  * @property {string} message
  */
 
-/** @typedef {Object<string, (number|boolean)>} FiredMap  Alert key -> time raised (epoch ms). */
+/**
+ * @typedef {Object<string, (number|boolean|CapCheck)>} FiredMap  Alert key -> time raised (epoch ms).
+ * One bookkeeping entry sits beside them: "cap:<cycle>" -> the figures that the
+ * cycle's alerts were last checked against.
+ */
+
+/**
+ * @typedef {Object} CapCheck
+ * @property {number} capUsd
+ * @property {?number} usedUsd   null when the spend was unknown.
+ */
 
 const DAY_MS = 86400000;
 // Float noise guard: 40 / 50 * 100 style math must still count as "at 80".
 const EPSILON = 1e-9;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const CYCLE_HEADS = new Set(["spend", "overcap", "forecast"]);
+const CAP_ALERT_HEADS = ["spend", "overcap", "forecast"];
+const CYCLE_HEADS = new Set([...CAP_ALERT_HEADS, "cap"]);
+// Caps are set in cents; anything smaller is noise, not a raise.
+const CAP_CHANGE_USD = 0.005;
 const SEVERITY_RANK = { critical: 0, warning: 1, info: 2 };
 
 // One or two days of history is too thin a baseline to call anything a spike.
@@ -283,6 +297,51 @@ function adoptCycleId(fired, now) {
   return String(best);
 }
 
+// ─── Spend cap changes ──────────────────────────────────────────────────────
+
+// A raised cap makes earlier alerts out of date: drop the ones that no longer
+// hold so they can be raised again. The spend at the last check counts as well
+// as the spend now: if that was within the new cap or below a threshold of it,
+// the raise did clear the alert, even if spend has since passed the new level.
+// Only a raise does this, so a small downward correction to the spend figure
+// never repeats an alert.
+function rearmForRaisedCap(fired, facts) {
+  const last = fired[`cap:${facts.cycleId}`];
+  const known = numOrNull(last?.capUsd);
+  if (known == null || facts.limit == null || facts.utilization == null) return;
+  if (facts.limit <= known + CAP_CHANGE_USD) return;
+
+  const lastUsed = numOrNull(last.usedUsd);
+  const lowest = Math.min(facts.utilization, lastUsed == null ? Infinity : (lastUsed / facts.limit) * 100);
+  const prefix = `spend:${facts.cycleId}:`;
+  for (const key of Object.keys(fired)) {
+    if (!key.startsWith(prefix)) continue;
+    if (Number(key.slice(prefix.length)) > lowest + EPSILON) delete fired[key];
+  }
+  // Spend itself must have passed the new cap: the Console's over-limit flag
+  // alone may be left over from the old one.
+  const passedNewCap =
+    lastUsed != null && lastUsed <= facts.limit + EPSILON && facts.used != null && facts.used > facts.limit + EPSILON;
+  if (!facts.overCap || passedNewCap) delete fired[`overcap:${facts.cycleId}`];
+  // The forecast alert named the old cap and the day it would be reached.
+  delete fired[`forecast:${facts.cycleId}`];
+}
+
+// Runs after the rules. With the cap removed (or zero, which reads as no cap) or
+// the spend unknown, the last figures are kept, so a later raise is still noticed.
+function rememberCap(fired, facts) {
+  const capKey = `cap:${facts.cycleId}`;
+  const raised = Object.keys(fired).some((key) => {
+    const parts = key.split(":");
+    return CAP_ALERT_HEADS.includes(parts[0]) && parts[1] === facts.cycleId;
+  });
+  if (!raised) delete fired[capKey];
+  else if (facts.limit != null && (facts.utilization != null || !fired[capKey])) {
+    const usedUsd = facts.used ?? (facts.utilization != null ? (facts.utilization / 100) * facts.limit : null);
+    fired[capKey] = { capUsd: facts.limit, usedUsd };
+  }
+}
+
 // ─── Individual rules ───────────────────────────────────────────────────────
 
 function spendAlerts(facts, settings, fired, mark, now) {
@@ -402,6 +461,8 @@ function freeExpiryAlerts(facts, settings, fired, mark, now) {
 function forecastAlerts(facts, settings, fired, mark, forecast) {
   if (!settings.forecastCapWarning || !forecast || typeof forecast !== "object") return [];
   if (forecast.willHitCap !== true || forecast.confidence !== "ok") return [];
+  // Spend has stopped, so the pace is history. Leave the key unused for a real overrun.
+  if (forecast.stalled === true) return [];
   if (facts.limit == null) return [];
   // Once the cap is reached the projection is old news.
   if (facts.overCap || (facts.utilization != null && facts.utilization + EPSILON >= 100)) return [];
@@ -507,7 +568,12 @@ export function evaluateAlerts(input = {}) {
 
   if (facts.cycleEnd == null) facts.cycleId = adoptCycleId(nextFired, clock);
 
-  if (!cfg.enabled) return { alerts: [], fired: nextFired };
+  rearmForRaisedCap(nextFired, facts);
+
+  if (!cfg.enabled) {
+    rememberCap(nextFired, facts);
+    return { alerts: [], fired: nextFired };
+  }
 
   const mark = (key) => {
     nextFired[key] = clock ?? true;
@@ -520,6 +586,7 @@ export function evaluateAlerts(input = {}) {
     ...spikeAlerts(facts, cfg, nextFired, mark),
     ...freeExpiryAlerts(facts, cfg, nextFired, mark, clock),
   ];
+  rememberCap(nextFired, facts);
   // Stable sort: most urgent first, rule order within a severity.
   alerts.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
 

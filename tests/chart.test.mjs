@@ -85,6 +85,13 @@ test("empty or missing rows give the placeholder", () => {
   assertWellFormed(renderSpendChart([], null));
 });
 
+test("the placeholder text can be replaced, and is escaped", () => {
+  const svg = renderSpendChart([], { emptyText: 'No <spend> & "more"' });
+  assertWellFormed(svg);
+  assert.equal(count(svg, /No &lt;spend&gt; &amp; &quot;more&quot;/g), 2); // label and text
+  assert.doesNotMatch(svg, /No spend history yet/);
+});
+
 test("all-null and non-finite values give the placeholder", () => {
   const rows = [
     { date: "2026-10-01", spendUsd: null },

@@ -28,10 +28,10 @@ The badge shows how close you are to trouble — typically billing-cycle spend v
 - Billing-cycle end date with a live countdown
 
 **Pro (optional one-time purchase)**
-- Alerts: desktop notifications and Slack/Discord webhooks for spend-cap thresholds, low or empty balance, expiring free credits and spend spikes
+- Alerts: desktop notifications and Slack/Discord webhooks for spend-cap thresholds, going over the cap, being on pace to reach it, low or empty balance, expiring free credits and spend spikes. Raising the cap mid-cycle re-arms the alerts that no longer apply. A webhook message that fails is retried at most five times, spread over no more than a day
 - Forecast: daily burn rate, projected cycle spend, and when credits run out
-- History: from activation on, daily spend kept beyond the Console's 30 days, with a chart and CSV export. Nothing is recorded without Pro; recorded history stays on the device if Pro stops and can be deleted from the popup or history page
-- Unlocked with a Polar license key ($19 one-time; product "Pro license for X API Usage Tracker (unofficial)"). Pro stays hidden until `pro/config.js` holds the seller's Polar organization ID and at least one benefit ID
+- History: from activation on, daily spend kept beyond the Console's 30 days, with a chart and CSV export. Each X developer account has its own history, so switching accounts keeps both. Nothing is recorded without Pro; recorded history stays on the device if Pro stops. It can be deleted, for all accounts at once, from the history page or, while Pro is off, from the popup
+- Unlocked with a Polar license key ($19 one-time; product "Pro license for X API Usage Tracker (unofficial)"). Each license is for one person, up to 5 Chrome profiles: see the [terms of sale](https://badges.zealot.company/terms/) and [refund policy](https://badges.zealot.company/refunds/). Removing the key also deletes the saved webhook URL and keeps the history. Pro stays hidden until `pro/config.js` holds the seller's Polar organization ID and at least one benefit ID
 
 **Releasing a Pro build**
 1. `npm test` (all tests) and `node tools/check-release.mjs`. The check refuses a sandbox build, sandbox identifiers anywhere in the shipped code or the production block (it compares against `tools/polar-sandbox.local.json`, kept locally and git-ignored), a missing X Pro benefit, Polar links on the wrong hosts, and any manifest change in permissions.
@@ -63,7 +63,7 @@ The extension reads the same cookie-authenticated console APIs that power the De
 - `GET /api/credits/pricing` — per-event unit prices for cost estimates
 
 - `background.js` — service worker, single source of truth. Polls every 3 minutes plus on-demand.
-- `pro/` — the Pro tier. Pure, tested modules (`history`, `forecast`, `alerts`, `chart`, `license`, `format`) plus `runtime.js` (service-worker side) and `popup-pro.js` (popup section). Run the tests with `node --test tests/*.test.mjs`.
+- `pro/` — the Pro tier. Pure, tested modules (`config`, `derive`, `history`, `forecast`, `alerts`, `chart`, `license`, `format`) plus `runtime.js` (service-worker side), `popup-pro.js` (popup section) and `history-page.js` (history page). Run the tests with `node --test tests/*.test.mjs`.
 - `history.html` — full-page spend history and CSV download (Pro).
 - `popup.html` / `popup.js` — the UI. Light xAI-inspired chrome (off-white, not the black Claude/Cursor popups).
 
@@ -76,7 +76,7 @@ Auth uses your existing X session cookies on `console.x.com` (`auth_token` or `t
 - `alarms` — periodic background refresh every 3 minutes
 - `host_permissions: ["https://console.x.com/*"]` — required to call the console APIs on your behalf
 
-**Your usage data stays in your browser.** There is no server of ours, no analytics and no tracking. Two things can leave it, both Pro-only and both described in [PRIVACY.md](PRIVACY.md): a Pro license key is sent to Polar to check it, and alerts go to a Slack or Discord webhook if you add one. Reaching Polar needs no extra permission; notifications and webhook access are optional permissions requested when you turn those features on.
+**Your usage data stays in your browser.** There is no server of ours, no analytics and no tracking. Two things can leave it, both Pro-only and both described in [PRIVACY.md](PRIVACY.md): a Pro license key is sent to Polar to check it, and alerts, with your developer account name and the spend, cap or balance figures, go to a Slack or Discord webhook if you add one. Reaching Polar needs no extra permission; notifications and webhook access are optional permissions requested when you turn those features on.
 
 ## Design
 

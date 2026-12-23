@@ -3,14 +3,15 @@
 // toolbar popup, which closes as soon as it loses focus.
 
 import { renderSpendChart } from "./chart.js";
-import { STORAGE_KEYS as K } from "./config.js";
-import { utcDay } from "./derive.js";
-import { historyRows, summarizeHistory, toCsv } from "./history.js";
+import { historyKey, isHistoryKey } from "./config.js";
+import { deleteHistoryText, emptyChartText, keptHistoryText, utcDay } from "./derive.js";
+import { calendarRows, historyRows, summarizeHistory, toCsv } from "./history.js";
 import { formatShortDate, formatUsd } from "./format.js";
 
 const TABLE_LIMIT = 400;
 const $ = (id) => document.getElementById(id);
 
+let status = null;
 let history = null;
 let usageState = null;
 let chartDays = 90;
@@ -61,7 +62,7 @@ function renderStats(today) {
 }
 
 function renderChart(today) {
-  const rows = historyRows(history, { to: today }).slice(-chartDays);
+  const rows = calendarRows(history, { today, days: chartDays });
   // Module output: an SVG string built from numbers and dates it has escaped.
   $("chart").innerHTML = renderSpendChart(rows, {
     width: 812,
@@ -69,6 +70,7 @@ function renderChart(today) {
     today,
     cycleStart: usageState?.billingCycleStart ?? null,
     maxBars: chartDays,
+    emptyText: emptyChartText(history, { today, days: chartDays }),
   });
   for (const btn of document.querySelectorAll(".range button")) {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.days) === chartDays));
@@ -102,6 +104,11 @@ function render() {
   renderStats(today);
   renderChart(today);
   renderTable(today);
+  // Other accounts' history is stored too, but only this one's is shown.
+  const others = (status?.historyAccounts || 0) - (status?.historyDays > 0 ? 1 : 0);
+  const name = usageState?.account?.name;
+  $("accounts-note").hidden = others < 1;
+  $("accounts-note").textContent = `This page shows ${name ? `the X developer account ${name}` : "the current X developer account"}. History is also kept for ${others} other account${others === 1 ? "" : "s"}. Sign in to the X Developer Console with another account to see its history.`;
 }
 
 function download() {
@@ -119,38 +126,51 @@ function download() {
 }
 
 async function load() {
-  const stored = await new Promise((resolve) => chrome.storage.local.get([K.history, "usageState"], resolve));
-  history = stored?.[K.history] ?? null;
+  const stored = await new Promise((resolve) => chrome.storage.local.get("usageState", resolve));
   usageState = stored?.usageState ?? null;
+  const key = historyKey(usageState?.account?.id);
+  const entry = key ? await new Promise((resolve) => chrome.storage.local.get(key, resolve)) : null;
+  history = entry?.[key] ?? null;
+  status = (await send({ type: "PRO_GET" })) ?? status;
 }
 
-// Two clicks: the first arms the button, the second deletes.
+// Two clicks: the first arms the button, the second deletes every account's
+// history. Returns a function that puts the current wording on the button.
 function armDelete(button, after) {
   let armed = false;
+  // Also disarms, so a second click never deletes more than the button said.
+  const relabel = () => {
+    armed = false;
+    button.textContent = deleteHistoryText(status).label;
+  };
+  relabel();
   button.addEventListener("click", async () => {
     if (!armed) {
       armed = true;
-      button.textContent = "Click again to delete";
+      button.textContent = deleteHistoryText(status).confirm;
       return;
     }
     button.disabled = true;
     const resp = await send({ type: "PRO_DELETE_HISTORY" });
     button.disabled = false;
-    armed = false;
-    button.textContent = resp ? "Deleted" : "Delete history";
-    if (resp) after(resp);
+    if (resp) {
+      status = resp;
+      after();
+    }
+    relabel();
   });
+  return relabel;
 }
 
 async function init() {
-  const status = await send({ type: "PRO_GET" });
+  status = await send({ type: "PRO_GET" });
   if (!status?.active) {
     $("locked").hidden = false;
     // History recorded while Pro was on is kept after it lapses; it can be
     // deleted here even without Pro.
-    if (status?.historyDays > 0) {
+    if (status?.historyAccounts > 0) {
       $("locked-kept").hidden = false;
-      $("locked-kept-text").textContent = `${status.historyDays} day${status.historyDays === 1 ? "" : "s"} of spend history from earlier Pro use are kept in this browser.`;
+      $("locked-kept-text").textContent = keptHistoryText(status);
       armDelete($("locked-delete"), () => {
         $("locked-kept").hidden = true;
       });
@@ -161,7 +181,7 @@ async function init() {
   $("content").hidden = false;
   render();
 
-  armDelete($("delete"), async () => {
+  const relabel = armDelete($("delete"), async () => {
     await load();
     render();
   });
@@ -173,9 +193,13 @@ async function init() {
     });
   }
   chrome.storage.onChanged.addListener(async (changes, area) => {
-    if (area !== "local" || !(K.history in changes)) return;
+    if (area !== "local") return;
+    const account = changes.usageState?.newValue?.account?.id ?? null;
+    const switched = "usageState" in changes && account !== (usageState?.account?.id ?? null);
+    if (!switched && !Object.keys(changes).some(isHistoryKey)) return;
     await load();
     render();
+    relabel();
   });
 }
 

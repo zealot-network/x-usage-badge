@@ -6,10 +6,19 @@
 // periodic re-render never wipes out something the user is typing.
 
 import { renderSpendChart } from "./chart.js";
-import { STORAGE_KEYS as K } from "./config.js";
-import { deriveForecast, totalBalance, utcDay, webhookTarget } from "./derive.js";
+import { REFUNDS_URL, TERMS_URL, historyKey } from "./config.js";
+import {
+  deleteHistoryText,
+  deriveForecast,
+  emptyChartText,
+  keptHistoryText,
+  parseThresholds,
+  totalBalance,
+  utcDay,
+  webhookTarget,
+} from "./derive.js";
 import { describeForecast } from "./forecast.js";
-import { historyRows, summarizeHistory } from "./history.js";
+import { calendarRows, historyRows, summarizeHistory } from "./history.js";
 import { formatShortDate, formatUsd } from "./format.js";
 
 const CHART_DAYS = 30;
@@ -79,7 +88,14 @@ function removeKeyLink() {
     const resp = await send({ type: "PRO_REMOVE_LICENSE" });
     if (resp) {
       status = resp;
-      build({ announce: "Key removed from this browser." });
+      build({
+        announce: resp.seatNotFreed
+          ? {
+              text: "Key removed from this browser, but its seat at Polar was not freed. You can free it on your Polar purchases page.",
+              kind: "error",
+            }
+          : "Key removed from this browser.",
+      });
     } else {
       remove.disabled = false;
     }
@@ -87,21 +103,22 @@ function removeKeyLink() {
   return remove;
 }
 
-// Two clicks: deletes the spend history kept on this device.
-function deleteHistoryLink(label = "Delete history") {
-  const del = el("button", { class: "pro-link", type: "button", text: label });
+// Two clicks: deletes the spend history kept on this device, for every account.
+function deleteHistoryLink() {
+  const wording = deleteHistoryText(status);
+  const del = el("button", { class: "pro-link", type: "button", text: wording.label });
   let armed = false;
   del.addEventListener("click", async () => {
     if (!armed) {
       armed = true;
-      del.textContent = "Click again to delete";
+      del.textContent = wording.confirm;
       return;
     }
     del.disabled = true;
     const resp = await send({ type: "PRO_DELETE_HISTORY" });
     if (resp) {
       status = resp;
-      build({ announce: "Spend history deleted from this browser." });
+      build({ announce: wording.done });
     } else {
       del.disabled = false;
     }
@@ -109,11 +126,13 @@ function deleteHistoryLink(label = "Delete history") {
   return del;
 }
 
-function managePurchase() {
-  const link = el("button", { class: "pro-link", type: "button", text: "Manage purchase" });
-  link.addEventListener("click", () => chrome.tabs.create({ url: status.portalUrl }));
+function tabLink(text, url) {
+  const link = el("button", { class: "pro-link", type: "button", text });
+  link.addEventListener("click", () => chrome.tabs.create({ url }));
   return link;
 }
+
+const managePurchase = () => tabLink("Manage purchase", status.portalUrl);
 
 // ─── Free: upgrade card ─────────────────────────────────────────────────────
 
@@ -149,7 +168,13 @@ function buildUpgrade(announce) {
     activateBtn.disabled = false;
     input.readOnly = false;
     if (!resp) {
-      setStatus(msg, "Couldn't check the key. Try again.", "error");
+      // Chrome stopped the service worker mid-request, perhaps while Polar was
+      // already activating the key.
+      setStatus(
+        msg,
+        "Couldn't check the key. This attempt may have used one of your key's seats. You can free an unused seat on your Polar purchases page. Try again in a minute.",
+        "error"
+      );
       return;
     }
     if (resp.ok) {
@@ -215,13 +240,8 @@ function buildUpgrade(announce) {
 
   // History recorded while Pro was on stays on this device; say so, and let
   // the user delete it.
-  const kept =
-    status.historyDays > 0
-      ? el("div", { class: "pro-license" }, [
-          el("span", { text: `Spend history from Pro kept here: ${status.historyDays} day${status.historyDays === 1 ? "" : "s"}` }),
-          deleteHistoryLink("Delete"),
-        ])
-      : null;
+  const keptText = keptHistoryText(status);
+  const kept = keptText ? el("div", { class: "pro-license" }, [el("span", { text: keptText }), deleteHistoryLink()]) : null;
 
   return [
     el("div", { class: "horizon" }),
@@ -241,6 +261,12 @@ function buildUpgrade(announce) {
       status.checkoutUrl && !paused
         ? el("div", { class: "pro-muted pro-tax", text: "Tax may be added at checkout. 14-day refund, no questions asked." })
         : null,
+      status.checkoutUrl && !paused
+        ? el("div", { class: "pro-muted pro-tax" }, [
+            el("div", { text: "Each license is for one person, up to 5 Chrome profiles." }),
+            el("div", { class: "pro-terms" }, [tabLink("Terms of sale", TERMS_URL), tabLink("Refund policy", REFUNDS_URL)]),
+          ])
+        : null,
       keyBlock,
       el("label", { class: "pro-field" }, [
         el("span", { text: "Already bought? Enter your key" }),
@@ -251,7 +277,7 @@ function buildUpgrade(announce) {
       el("div", {
         class: "pro-consent",
         id: "pro-consent",
-        text: "Activating means: your key is sent to Polar to check it, then about once a day; the extension starts keeping a daily history of your X API spend, only on this device; alerts go only where you turn them on.",
+        text: "When you click Activate, your key is sent to Polar to check it, and again about once a day. The extension then keeps a daily history of your X API spend, usage counts and credit balance for up to two years, only on this device, with earlier days filled in where the Console provides them. Alerts go only where you turn them on.",
       }),
       msg,
       el("div", {
@@ -341,6 +367,7 @@ function buildAlerts(announce) {
     placeholder: "https://hooks.slack.com/services/…",
     autocomplete: "off",
     spellcheck: false,
+    "aria-describedby": "pro-webhook-note",
   });
 
   const check = (input, label) => el("label", { class: "pro-check" }, [input, el("span", { text: label })]);
@@ -355,17 +382,15 @@ function buildAlerts(announce) {
       setStatus(msg, "Webhook must be a Slack or Discord webhook URL.", "error");
       return;
     }
-    // Accept "50, 80, 100", "50% 80%" and "50;80": anything that reads as numbers.
-    const tokens = thresholds.value.split(/[\s,;]+/).filter(Boolean);
-    const parsed = tokens.map((t) => parseFloat(t)).filter((n) => Number.isFinite(n) && n >= 1 && n <= 500);
-    if (tokens.length && parsed.length !== tokens.length) {
-      setStatus(msg, "Thresholds must be percentages between 1 and 500, such as 50, 80, 100.", "error");
+    const parsed = parseThresholds(thresholds.value);
+    if (parsed.error) {
+      setStatus(msg, parsed.error, "error");
       return;
     }
     const prev = status.settings;
     const settings = {
       enabled: enabled.checked,
-      spendThresholds: parsed,
+      spendThresholds: parsed.values,
       lowBalanceUsd: Number(lowBalance.value),
       outOfCredits: outOfCredits.checked,
       overCap: overCap.checked,
@@ -449,6 +474,12 @@ function buildAlerts(announce) {
       check(spikes, "Unusual spend spike"),
       check(expiry, "Free credits about to expire"),
       el("label", { class: "pro-field" }, [el("span", { text: "Slack or Discord webhook (optional)" }), webhook]),
+      // Shown before Save: this is where the figures start leaving the device.
+      el("div", {
+        class: "pro-consent",
+        id: "pro-webhook-note",
+        text: "Each alert sent to this webhook includes your X developer account name and the spend, cap or balance figures.",
+      }),
       el("div", { class: "pro-actions" }, [save, test]),
     ]),
     msg,
@@ -462,11 +493,15 @@ async function refreshData() {
   const linesEl = slot.querySelector("#pro-forecast-lines");
   if (!linesEl) return;
 
-  const stored = await new Promise((resolve) => chrome.storage.local.get(K.history, resolve));
-  const history = stored?.[K.history];
+  const state = lastState;
+  // No account (never signed in): nothing to look up.
+  const key = historyKey(state.account?.id);
+  const stored = key ? await new Promise((resolve) => chrome.storage.local.get(key, resolve)) : null;
+  // A newer state arrived meanwhile, perhaps for another account; it draws itself.
+  if (state !== lastState || !linesEl.isConnected) return;
+  const history = stored?.[key];
   const now = Date.now();
   const today = utcDay(now);
-  const state = lastState;
 
   const forecast = deriveForecast(state, history, now);
   const lines = describeForecast(forecast, { capUsd: state.spend?.limitUsd ?? null, balanceUsd: totalBalance(state) });
@@ -476,17 +511,18 @@ async function refreshData() {
       : [el("li", { text: "Not enough spend history yet. A forecast appears after a day or two of usage." })])
   );
 
-  const rows = historyRows(history, { to: today }).slice(-CHART_DAYS);
+  const rows = calendarRows(history, { today, days: CHART_DAYS });
   // Module output: an SVG string built from numbers and dates it has escaped.
   slot.querySelector("#pro-chart").innerHTML = renderSpendChart(rows, {
     today,
     cycleStart: state.billingCycleStart ?? null,
     maxBars: CHART_DAYS,
+    emptyText: emptyChartText(history, { today, days: CHART_DAYS }),
   });
 
   // Usage counts are backfilled 30 days but spend only for the current cycle,
   // so date the total from the first day that actually has a spend figure.
-  const all = summarizeHistory(history, { today, days: 730 });
+  const all = summarizeHistory(history, { today, days: Infinity });
   const firstSpend = historyRows(history, { to: today }).find((r) => r.spendUsd != null);
   slot.querySelector("#pro-history-meta").replaceChildren(
     ...(firstSpend
@@ -518,9 +554,7 @@ export async function initPro(container) {
 }
 
 /** Refreshes the forecast and chart for a new usage state. */
-export function updatePro(state, { hidden = false } = {}) {
+export function updatePro(state) {
   lastState = state;
-  if (!slot) return;
-  slot.hidden = hidden;
   refreshData();
 }

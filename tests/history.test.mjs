@@ -5,6 +5,7 @@ import {
   HISTORY_VERSION,
   emptyHistory,
   buildSnapshot,
+  calendarRows,
   mergeHistory,
   historyRows,
   summarizeHistory,
@@ -1034,6 +1035,7 @@ test("the module exports exactly the specified API", async () => {
   assert.deepEqual(Object.keys(mod).sort(), [
     "HISTORY_VERSION",
     "buildSnapshot",
+    "calendarRows",
     "emptyHistory",
     "historyRows",
     "mergeHistory",
@@ -1048,4 +1050,26 @@ test("the module never reads the clock or touches chrome, DOM or network", async
   // Comments mention chrome.* and toISOString(); only the code is checked.
   const source = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
   assert.equal(/Date\.now\s*\(|new Date\(\s*\)|chrome\.|document\.|window\.|fetch\(|Math\.random/.test(source), false);
+});
+
+test("calendarRows gives one row per calendar day and agrees with the summary", () => {
+  const day = (usd) => ({ spendUsd: usd, byEvent: { Post: 1 }, balanceUsd: null });
+  const history = {
+    version: 1,
+    days: { "2030-11-01": day(10), "2031-02-27": day(1), "2031-03-01": day(2), "2031-03-02": day(5) },
+  };
+  const rows = calendarRows(history, { today: "2031-03-01", days: 4 });
+  assert.deepEqual(rows.map((r) => [r.date, r.spendUsd]), [
+    ["2031-02-26", null],
+    ["2031-02-27", 1],
+    ["2031-02-28", null],
+    ["2031-03-01", 2],
+  ]);
+  const total = rows.reduce((sum, r) => sum + (r.spendUsd ?? 0), 0);
+  assert.equal(total, summarizeHistory(history, { today: "2031-03-01", days: 4 }).spendUsd);
+  assert.equal(calendarRows(null, { today: "2031-03-01" }).length, 30);
+  assert.equal(calendarRows(history, { today: "2031-03-01", days: 365 }).length, 365);
+  for (const bad of [null, {}, { today: "x" }, { today: "2031-03-01", days: 0 }, { today: "2031-03-01", days: Infinity }]) {
+    assert.deepEqual(calendarRows(history, bad), []);
+  }
 });

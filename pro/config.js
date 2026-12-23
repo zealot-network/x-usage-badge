@@ -54,6 +54,10 @@ export const POLAR_API_BASE_SANDBOX = "https://sandbox-api.polar.sh";
 
 export const PRO_PRICE_LABEL = "$19";
 
+// The seller's terms of sale and refund policy, linked under the buy button.
+export const TERMS_URL = "https://badges.zealot.company/terms/";
+export const REFUNDS_URL = "https://badges.zealot.company/refunds/";
+
 // How often a stored key is re-checked, how long Pro stays unlocked when Polar
 // cannot be reached since the last successful check, and the shortest gap
 // between two checks the user asks for by hand.
@@ -67,14 +71,37 @@ export const LICENSE_PAUSED_RECHECK_MS = 30 * 60 * 1000;
 // seller re-enables it), then never again until the user acts.
 export const LICENSE_INVALID_GIVE_UP_MS = 30 * 24 * 60 * 60 * 1000;
 
-// chrome.storage.local keys owned by the Pro tier.
+// chrome.storage.local keys owned by the Pro tier. history and alertsFired are
+// prefixes: each X developer account has its own entry (see historyKey).
 export const STORAGE_KEYS = Object.freeze({
   license: "proLicense",
   history: "proHistory",
-  historyAccount: "proHistoryAccount",
   alertSettings: "proAlertSettings",
   alertsFired: "proAlertsFired",
+  webhookRetries: "proWebhookRetries",
+  // A wait Polar asked for while no key was stored to keep it on (epoch ms).
+  polarWaitUntil: "proPolarWaitUntil",
 });
+
+// One storage entry per account, so two accounts' data can neither blend nor
+// overwrite each other. The prefix also keeps an account ID such as
+// "__proto__" from ever being an object key by itself.
+function accountKey(prefix, accountId) {
+  const id = typeof accountId === "string" || Number.isFinite(accountId) ? String(accountId).trim() : "";
+  return id ? `${prefix}:${id}` : null;
+}
+
+/** Storage key of an account's spend history, or null when the account is unknown. */
+export const historyKey = (accountId) => accountKey(STORAGE_KEYS.history, accountId);
+
+/** Storage key of an account's raised alerts, or null when the account is unknown. */
+export const alertsFiredKey = (accountId) => accountKey(STORAGE_KEYS.alertsFired, accountId);
+
+/** Whether a storage key holds some account's spend history. */
+export const isHistoryKey = (key) => key.startsWith(`${STORAGE_KEYS.history}:`);
+
+/** Whether a storage key holds some account's raised alerts. */
+export const isAlertsFiredKey = (key) => key.startsWith(`${STORAGE_KEYS.alertsFired}:`);
 
 /**
  * The one normaliser for Polar identifiers, used by the extension and by every
